@@ -19,6 +19,8 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.88.0
+        with:
+          toolchain: 1.88.0
 
       - name: Run tests
         run: cargo test --workspace
@@ -37,6 +39,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.88.0
         with:
+          toolchain: 1.88.0
           targets: wasm32-unknown-unknown
 
       - name: Build WASM artifacts
@@ -50,7 +53,7 @@ jobs:
 
       - name: Generate changelog from conventional commits
         id: changelog
-        uses: orhun/git-cliff-action@v3
+        uses: orhun/git-cliff-action@v4
         with:
           config: cliff.toml
           args: --latest --strip header
@@ -66,5 +69,4 @@ jobs:
           files: |
             target/wasm32-unknown-unknown/release/*.wasm
             target/wasm32-unknown-unknown/release/SHA256SUMS
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          token: ${{ secrets.GITHUB_TOKEN }}

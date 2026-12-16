@@ -2865,6 +2865,53 @@ impl RouterCore {
             .map(|v| !v.is_empty())
             .unwrap_or(false)
     }
+
+    /// Splits a request path into its non-empty segments.
+    ///
+    /// Empty segments produced by leading, trailing, or repeated slashes
+    /// (e.g. `//users`, `/users/`, `/users//profile`) are filtered out so
+    /// callers never index into a missing segment and never panic.
+    fn split_path_segments(env: &Env, path: &String) -> Vec<String> {
+        let mut segments = Vec::new(env);
+        let mut current = alloc::string::String::new();
+        let raw = path.to_string();
+        for ch in raw.chars() {
+            if ch == '/' {
+                if !current.is_empty() {
+                    segments.push_back(String::from_str(env, &current));
+                    current.clear();
+                }
+            } else {
+                current.push(ch);
+            }
+        }
+        if !current.is_empty() {
+            segments.push_back(String::from_str(env, &current));
+        }
+        segments
+    }
+
+    /// Matches a request path against a registered route name, ignoring empty
+    /// path segments. Returns `true` when the normalized segment sequences are
+    /// equal. Never panics on empty or malformed paths.
+    fn path_matches_route(env: &Env, path: &String, route_name: &String) -> bool {
+        let path_segments = Self::split_path_segments(env, path);
+        let route_segments = Self::split_path_segments(env, route_name);
+        if path_segments.len() != route_segments.len() {
+            return false;
+        }
+        for i in 0..path_segments.len() {
+            match (path_segments.get(i), route_segments.get(i)) {
+                (Some(a), Some(b)) => {
+                    if a != b {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
 }
 
 // ΓöÇΓöÇ Tests ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
@@ -7867,5 +7914,64 @@ mod tests {
         let long_tag = alloc::string::String::from("a").repeat(MAX_METADATA_TAG_LEN + 1);
         let result = client.try_add_route_tag(&admin, &name, &String::from_str(&env, &long_tag));
         assert_eq!(result, Err(Ok(RouterError::InvalidMetadata)));
+    }
+
+    // ── Issue #1780: empty path segments must not panic ──────────────────────
+
+    #[test]
+    fn test_split_path_segments_filters_empty_segments() {
+        let env = Env::default();
+        let path = String::from_str(&env, "//users");
+        let segments = RouterCore::split_path_segments(&env, &path);
+        assert_eq!(segments.len(), 1);
+        assert_eq!(segments.get(0).unwrap(), String::from_str(&env, "users"));
+    }
+
+    #[test]
+    fn test_path_matches_route_handles_leading_double_slash() {
+        let env = Env::default();
+        let route = String::from_str(&env, "/users");
+        let path = String::from_str(&env, "//users");
+        assert!(RouterCore::path_matches_route(&env, &path, &route));
+    }
+
+    #[test]
+    fn test_path_matches_route_handles_trailing_slash() {
+        let env = Env::default();
+        let route = String::from_str(&env, "/users");
+        let path = String::from_str(&env, "/users/");
+        assert!(RouterCore::path_matches_route(&env, &path, &route));
+    }
+
+    #[test]
+    fn test_path_matches_route_handles_repeated_slashes() {
+        let env = Env::default();
+        let route = String::from_str(&env, "/users/profile");
+        let path = String::from_str(&env, "//users///profile//");
+        assert!(RouterCore::path_matches_route(&env, &path, &route));
+    }
+
+    #[test]
+    fn test_path_matches_route_rejects_different_paths() {
+        let env = Env::default();
+        let route = String::from_str(&env, "/users");
+        let path = String::from_str(&env, "//orders");
+        assert!(!RouterCore::path_matches_route(&env, &path, &route));
+    }
+
+    #[test]
+    fn test_path_matches_route_empty_path_does_not_panic() {
+        let env = Env::default();
+        let route = String::from_str(&env, "/users");
+        let path = String::from_str(&env, "");
+        assert!(!RouterCore::path_matches_route(&env, &path, &route));
+    }
+
+    #[test]
+    fn test_path_matches_route_only_slashes_does_not_panic() {
+        let env = Env::default();
+        let route = String::from_str(&env, "/users");
+        let path = String::from_str(&env, "////");
+        assert!(!RouterCore::path_matches_route(&env, &path, &route));
     }
 }

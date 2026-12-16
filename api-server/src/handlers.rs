@@ -1,6 +1,6 @@
 use axum::{
     extract::{Path, State},
-    http::StatusCode,
+    http::{HeaderMap, HeaderValue, Method, StatusCode},
     response::IntoResponse,
     Json,
 };
@@ -232,6 +232,7 @@ pub async fn get_route(
     State(state): State<AppState>,
     Path(name): Path<String>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)> {
+    let name = normalize_route_name(&name);
     if let Err(message) = validate_route_name(&name) {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -278,13 +279,16 @@ pub async fn get_route(
 /// A slash must be percent-encoded by HTTP clients when it appears inside the
 /// path parameter so the router still receives it as one name segment.
 fn validate_route_name(name: &str) -> Result<(), String> {
-    if name.is_empty() {
+    // Tolerate empty path segments (e.g. `//users`) by normalizing them away
+    // instead of panicking or rejecting the request outright.
+    let normalized = normalize_route_name(name);
+    if normalized.is_empty() {
         return Err("route name must not be empty".to_string());
     }
-    if name.len() > 64 {
+    if normalized.len() > 64 {
         return Err("route name must be at most 64 characters".to_string());
     }
-    if name
+    if normalized
         .bytes()
         .all(|byte| matches!(byte, b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'/'))
     {
@@ -294,9 +298,50 @@ fn validate_route_name(name: &str) -> Result<(), String> {
     }
 }
 
+/// Collapses repeated slashes and trims leading/trailing slashes so that
+/// requests containing empty path segments (e.g. `//users`) are handled
+/// gracefully rather than causing a panic during route matching.
+fn normalize_route_name(name: &str) -> String {
+    name.split('/')
+        .filter(|segment| !segment.is_empty())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Handles CORS preflight (`OPTIONS`) requests for API routes.
+///
+/// Returns the appropriate CORS headers so browsers can complete preflight
+/// checks without the request falling through to an unhandled route.
+pub async fn cors_preflight() -> impl IntoResponse {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "access-control-allow-origin",
+        HeaderValue::from_static("*"),
+    );
+    headers.insert(
+        "access-control-allow-methods",
+        HeaderValue::from_static("GET, POST, OPTIONS"),
+    );
+    headers.insert(
+        "access-control-allow-headers",
+        HeaderValue::from_static("content-type, authorization"),
+    );
+    headers.insert(
+        "access-control-max-age",
+        HeaderValue::from_static("86400"),
+    );
+    (StatusCode::NO_CONTENT, headers)
+}
+
+/// Returns whether the given HTTP method is a CORS preflight request.
+pub fn is_preflight(method: &Method) -> bool {
+    method == Method::OPTIONS
+}
+
 #[cfg(test)]
 mod route_name_tests {
-    use super::validate_route_name;
+    use super::{is_preflight, normalize_route_name, validate_route_name};
+    use axum::http::Method;
 
     #[test]
     fn rejects_empty_route_name() {
@@ -316,6 +361,21 @@ mod route_name_tests {
     #[test]
     fn accepts_router_core_route_name_characters() {
         assert!(validate_route_name("dex/v1-quote").is_ok());
+    }
+
+    #[test]
+    fn tolerates_empty_path_segments() {
+        assert_eq!(normalize_route_name("//users"), "users");
+        assert_eq!(normalize_route_name("/users//"), "users");
+        assert_eq!(normalize_route_name("dex//v1-quote"), "dex/v1-quote");
+        assert!(validate_route_name("//users").is_ok());
+    }
+
+    #[test]
+    fn detects_cors_preflight_requests() {
+        assert!(is_preflight(&Method::OPTIONS));
+        assert!(!is_preflight(&Method::GET));
+        assert!(!is_preflight(&Method::POST));
     }
 }
 
