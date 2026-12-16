@@ -13,7 +13,7 @@ members = [
 ]
 
 [workspace.dependencies]
-soroban-sdk = { version = "21.7.6", default-features = false }
+soroban-sdk = { version = "21.7.7", default-features = false }
 
 [profile.release]
 opt-level = "z"

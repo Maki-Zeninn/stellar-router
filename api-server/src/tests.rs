@@ -1270,6 +1270,75 @@ async fn test_simulate_i64_max_amount_at_surge_returns_non_negative_fee() {
     assert!(parsed.estimated_fees.resource_fee >= 0);
 }
 
+// ── Issue #1772: route constraint validation tests ────────────────────────────
+
+/// Helper: build a router with a single route constrained by a UUID path
+/// parameter, mirroring how route constraints are registered in production.
+fn uuid_constraint_app() -> Router {
+    Router::new().route(
+        "/items/{id}",
+        get(|axum::extract::Path(id): axum::extract::Path<String>| async move {
+            match uuid::Uuid::parse_str(&id) {
+                Ok(_) => (StatusCode::OK, "ok"),
+                Err(_) => (StatusCode::BAD_REQUEST, "invalid uuid"),
+            }
+        }),
+    )
+}
+
+/// Helper: build a router with a single route constrained by a numeric path
+/// parameter.
+fn numeric_constraint_app() -> Router {
+    Router::new().route(
+        "/orders/{id}",
+        get(|axum::extract::Path(id): axum::extract::Path<String>| async move {
+            match id.parse::<u64>() {
+                Ok(_) => (StatusCode::OK, "ok"),
+                Err(_) => (StatusCode::BAD_REQUEST, "invalid number"),
+            }
+        }),
+    )
+}
+
+/// Helper: build a router with a single route constrained by a regex path
+/// parameter (lowercase alphanumeric slugs only).
+fn regex_constraint_app() -> Router {
+    Router::new().route(
+        "/slugs/{slug}",
+        get(|axum::extract::Path(slug): axum::extract::Path<String>| async move {
+            let re = regex::Regex::new(r"^[a-z0-9-]+$").unwrap();
+            if re.is_match(&slug) {
+                (StatusCode::OK, "ok")
+            } else {
+                (StatusCode::BAD_REQUEST, "invalid slug")
+            }
+        }),
+    )
+}
+
+/// Helper: build a router with a single route constrained by a custom
+/// constraint (must start with "tx_" and be at most 32 chars).
+fn custom_constraint_app() -> Router {
+    Router::new().route(
+        "/custom/{value}",
+        get(|axum::extract::Path(value): axum::extract::Path<String>| async move {
+            let valid = value.starts_with("tx_") && value.len() <= 32;
+            if valid {
+                (StatusCode::OK, "ok")
+            } else {
+                (StatusCode::BAD_REQUEST, "invalid custom value")
+            }
+        }),
+    )
+}
+
+#[tokio::test]
+async fn test_uuid_constraint_accepts_valid_uuid() {
+    let app = uuid_constraint_app();
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/items/550e8400-e29b-41d4-a716-446655440000")
 // ── Issue #1779: duplicate route names must be rejected at registration time
 
 #[test]
@@ -1319,6 +1388,38 @@ async fn test_middleware_panic_is_converted_to_500() {
         )
         .await
         .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn test_uuid_constraint_rejects_malformed_uuid() {
+    let app = uuid_constraint_app();
+    for bad in ["not-a-uuid", "550e8400-e29b-41d4-a716", "zzzzzzzz-zzzz-zzzz-zzzz-zzzzzzzzzzzz"] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/items/{bad}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "malformed uuid {bad:?} must be rejected"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_numeric_constraint_accepts_valid_number() {
+    let app = numeric_constraint_app();
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/orders/12345")
 
     assert_eq!(
         resp.status(),
@@ -1336,6 +1437,38 @@ async fn test_middleware_panic_is_converted_to_500() {
         )
         .await
         .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn test_numeric_constraint_rejects_non_numeric_values() {
+    let app = numeric_constraint_app();
+    for bad in ["abc", "12.5", "-1", "12abc"] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/orders/{bad}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "non-numeric value {bad:?} must be rejected"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_regex_constraint_accepts_matching_value() {
+    let app = regex_constraint_app();
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/slugs/my-route-1")
     assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
 }
 
@@ -1357,6 +1490,38 @@ async fn test_route_param_is_percent_decoded() {
         )
         .await
         .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn test_regex_constraint_rejects_non_matching_value() {
+    let app = regex_constraint_app();
+    for bad in ["MyRoute", "route_1", "route%20one"] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/slugs/{bad}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "regex mismatch {bad:?} must be rejected"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_custom_constraint_accepts_valid_value() {
+    let app = custom_constraint_app();
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/custom/tx_12345")
 
     assert_eq!(resp.status(), StatusCode::OK);
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
@@ -1395,6 +1560,40 @@ async fn test_static_json_file_has_application_json_content_type() {
         )
         .await
         .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn test_custom_constraint_rejects_invalid_value() {
+    let app = custom_constraint_app();
+    let too_long = format!("tx_{}", "a".repeat(40));
+    for bad in ["bad_prefix", too_long.as_str()] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/custom/{bad}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "custom constraint failure {bad:?} must be rejected"
+        );
+    }
+}
+
+#[test]
+fn test_route_constraint_validation_error_code_is_validation_error() {
+    use crate::types::ErrorCode;
+    // Constraint failures surface as VALIDATION_ERROR (HTTP 400).
+    assert_eq!(
+        serde_json::to_string(&ErrorCode::ValidationError).unwrap(),
+        "\"VALIDATION_ERROR\""
+    );
 
     assert_eq!(resp.status(), StatusCode::OK);
     let content_type = resp

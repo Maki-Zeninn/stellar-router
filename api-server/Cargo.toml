@@ -12,26 +12,26 @@ name = "router-api-server"
 path = "src/main.rs"
 
 [dependencies]
-axum = { version = "0.7.9", features = ["tokio", "ws"] }
-tokio = { version = "1.44.2", features = ["full"] }
-tokio-tungstenite = { version = "0.26.2" }
+axum = { version = "0.8.4", features = ["tokio", "ws"] }
+tokio = { version = "1.45.1", features = ["full"] }
+tokio-tungstenite = { version = "0.27.0" }
 serde = { version = "1.0.219", features = ["derive"] }
 serde_json = { version = "1.0.140" }
-reqwest = { version = "0.12.15", features = ["json", "rustls-tls"], default-features = false }
+reqwest = { version = "0.12.20", features = ["json", "rustls-tls"], default-features = false }
 tracing = { version = "0.1.41" }
 tracing-subscriber = { version = "0.3.19", features = ["env-filter", "fmt"] }
 anyhow = { version = "1.0.98" }
 dashmap = { version = "6.1.0" }
-futures-util = { version = "0.3" }
-clap = { version = "4.5.37", features = ["derive", "env"] }
+futures-util = { version = "0.3.31" }
+clap = { version = "4.5.40", features = ["derive", "env"] }
 async-trait = { version = "0.1.88" }
-tower-http = { version = "0.5", features = ["cors"] }
-uuid = { version = "1", features = ["v4"] }
-utoipa = { version = "5", features = ["axum_extras", "preserve_order"] }
-utoipa-swagger-ui = { version = "8", features = ["axum"] }
+tower-http = { version = "0.6.6", features = ["cors"] }
+uuid = { version = "1.16.0", features = ["v4"] }
+utoipa = { version = "5.3.1", features = ["axum_extras", "preserve_order"] }
+utoipa-swagger-ui = { version = "9.0.0", features = ["axum"] }
 
 [dev-dependencies]
-axum-test = "15.0"
-tower = { version = "0.5", features = ["util"] }
-tokio = { version = "1.44.2", features = ["full"] }
-futures-util = { version = "0.3" }
+axum-test = "17.1.0"
+tower = { version = "0.5.2", features = ["util"] }
+tokio = { version = "1.45.1", features = ["full"] }
+futures-util = { version = "0.3.31" }
