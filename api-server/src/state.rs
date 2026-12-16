@@ -24,6 +24,7 @@ pub struct AppState {
     /// When true, route matching ignores case (e.g. `/Users` matches `/users`).
     /// Defaults to false to preserve case-sensitive matching.
     pub case_insensitive_routes: bool,
+    pub registered_route_names: Arc<DashMap<String, ()>>,
 }
 
 impl AppState {
@@ -67,6 +68,20 @@ impl AppState {
             tx_subscribers: Arc::new(DashMap::new()),
             ws_connection_count: Arc::new(AtomicUsize::new(0)),
             case_insensitive_routes,
+            registered_route_names: Arc::new(DashMap::new()),
+        }
+    }
+
+    /// Registers a route name, returning an error if the name is already in use.
+    pub fn register_route_name(&self, name: &str) -> Result<(), String> {
+        match self.registered_route_names.entry(name.to_string()) {
+            dashmap::mapref::entry::Entry::Occupied(_) => {
+                Err(format!("route name '{}' is already registered", name))
+            }
+            dashmap::mapref::entry::Entry::Vacant(entry) => {
+                entry.insert(());
+                Ok(())
+            }
         }
     }
 

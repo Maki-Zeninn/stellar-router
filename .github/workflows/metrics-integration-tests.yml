@@ -11,12 +11,16 @@ on:
       - 'metrics/**'
       - '.github/workflows/metrics-integration-tests.yml'
 
+permissions:
+  contents: read
+
 jobs:
   metrics-integration-test:
     name: Metrics Exporter Integration Tests
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@1.88.0
