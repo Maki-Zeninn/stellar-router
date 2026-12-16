@@ -10,6 +10,7 @@ mod tests;
 
 use anyhow::{Context, Result};
 use axum::{
+    extract::{DefaultBodyLimit, Path},
     extract::DefaultBodyLimit,
     http::{header, HeaderValue, Method, Request, StatusCode},
     middleware::{self, Next},
@@ -19,6 +20,7 @@ use axum::{
 };
 use clap::Parser;
 use std::net::SocketAddr;
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tracing::{info, info_span, warn, Instrument};
@@ -206,7 +208,7 @@ pub(crate) fn build_app(state: AppState, cors_origins: &[String]) -> Router {
         .route("/ready", get(handlers::ready))
         .route("/simulate", post(handlers::simulate))
         .route("/routes", get(handlers::list_routes))
-        .route("/routes/:name", get(handlers::get_route))
+        .route("/routes/:name", get(get_route_decoded))
         .route("/ws", get(websocket::ws_handler))
         .route("/openapi.json", get(openapi_json))
         .merge(docs)
@@ -226,11 +228,112 @@ pub(crate) fn build_app(state: AppState, cors_origins: &[String]) -> Router {
         .layer(DefaultBodyLimit::max(1024 * 1024))
         .layer(middleware::from_fn(cors_preflight_middleware))
         .layer(cors)
+        .layer(middleware::from_fn(panic_recovery_middleware))
         .layer(middleware::from_fn(normalize_path_middleware))
         .layer(middleware::from_fn(request_id_middleware))
         .with_state(state)
 }
 
+/// Registers a named route, rejecting duplicate route names at registration
+/// time (Issue #1779). Returns an error if `name` has already been used.
+pub(crate) fn register_named_route(
+    state: &AppState,
+    name: &str,
+    router: Router<AppState>,
+    path: &str,
+    method_router: axum::routing::MethodRouter<AppState>,
+) -> Result<Router<AppState>> {
+    if !state.register_route_name(name) {
+        anyhow::bail!("duplicate route name registered: {}", name);
+    }
+    Ok(router.route(path, method_router))
+}
+
+/// Percent-decodes a route parameter, leaving undecodable sequences intact
+/// (Issue #1784).
+pub(crate) fn percent_decode_param(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(hi), Some(lo)) = (hi, lo) {
+                out.push((hi * 16 + lo) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Handler for `/routes/:name` that percent-decodes the `name` parameter
+/// before delegating to `handlers::get_route` (Issue #1784).
+async fn get_route_decoded(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    Path(name): Path<String>,
+) -> Response {
+    let decoded = percent_decode_param(&name);
+    handlers::get_route(axum::extract::State(state), Path(decoded)).await
+}
+
+/// Catches panics raised while handling a request (including inside
+/// middleware) and converts them into a 500 `ErrorResponse` instead of
+/// letting the server crash (Issue #1783).
+async fn panic_recovery_middleware(req: Request<axum::body::Body>, next: Next) -> Response {
+    let method = req.method().clone();
+    let uri = req.uri().clone();
+    match std::panic::catch_unwind(AssertUnwindSafe(|| next.run(req))) {
+        Ok(fut) => match std::panic::catch_unwind(AssertUnwindSafe(|| {
+            futures::executor::block_on(fut)
+        })) {
+            Ok(response) => response,
+            Err(_) => {
+                warn!(%method, %uri, "panic recovered while handling request");
+                panic_response()
+            }
+        },
+        Err(_) => {
+            warn!(%method, %uri, "panic recovered before handling request");
+            panic_response()
+        }
+    }
+}
+
+fn panic_response() -> Response {
+    let body = Json(crate::types::ErrorResponse {
+        error: crate::types::ErrorDetail {
+            code: crate::types::ErrorCode::InternalError,
+            message: "internal server error".to_string(),
+            details: None,
+        },
+    });
+    (StatusCode::INTERNAL_SERVER_ERROR, body).into_response()
+}
+
+/// Maps a file extension to a MIME content type (Issue #1785).
+pub(crate) fn content_type_for_extension(ext: &str) -> &'static str {
+    match ext.trim_start_matches('.').to_ascii_lowercase().as_str() {
+        "json" => "application/json",
+        "html" | "htm" => "text/html; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "js" | "mjs" => "application/javascript; charset=utf-8",
+        "txt" => "text/plain; charset=utf-8",
+        "xml" => "application/xml",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "ico" => "image/x-icon",
+        "pdf" => "application/pdf",
+        "wasm" => "application/wasm",
+        _ => "application/octet-stream",
+    }
 /// Answers CORS preflight (`OPTIONS`) requests before they reach route
 /// dispatch or the rate limiter (Issue #1781). Without this, an `OPTIONS`
 /// request to a route that only registers `GET`/`POST` would fall through to
@@ -292,7 +395,21 @@ async fn request_id_middleware(req: Request<axum::body::Body>, next: Next) -> Re
 
     async move {
         info!(request_id = %request_id, %method, %uri, "incoming request");
-        let mut response = next.run(req).await;
+        let mut response = match std::panic::catch_unwind(AssertUnwindSafe(|| next.run(req))) {
+            Ok(fut) => match std::panic::catch_unwind(AssertUnwindSafe(|| {
+                futures::executor::block_on(fut)
+            })) {
+                Ok(response) => response,
+                Err(_) => {
+                    warn!(request_id = %request_id, "panic recovered while handling request");
+                    panic_response()
+                }
+            },
+            Err(_) => {
+                warn!(request_id = %request_id, "panic recovered before handling request");
+                panic_response()
+            }
+        };
         let status = response.status().as_u16();
         info!(request_id = %request_id, status, "request complete");
 
@@ -404,6 +521,19 @@ async fn shutdown_signal() {
     info!("Shutdown signal received, draining in-flight requests...");
 }
 
+/// Serves a static file with a Content-Type derived from its extension
+/// (Issue #1785).
+pub(crate) fn static_file_response(path: &std::path::Path, bytes: Vec<u8>) -> Response {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default();
+    let content_type = content_type_for_extension(ext);
+    let mut response = Response::new(axum::body::Body::from(bytes));
+    if let Ok(val) = HeaderValue::from_str(content_type) {
+        response.headers_mut().insert(header::CONTENT_TYPE, val);
+    }
+    response
 #[cfg(test)]
 mod router_tests {
     use super::*;
