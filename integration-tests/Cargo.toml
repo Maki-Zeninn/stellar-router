@@ -27,7 +27,7 @@ path = "tests/quote_execution_multicall_pipeline.rs"
 
 [dev-dependencies]
 # Local integration tests require soroban-sdk and contract crates
-soroban-sdk = { version = "21.7.6", features = ["testutils"] }
+soroban-sdk = { version = "22.0.0", features = ["testutils"] }
 
 # soroban-env-host declares `ed25519-dalek = ">=2.0.0"` with no upper bound,
 # so an unconstrained resolve can pick 3.x, which has a different
