@@ -180,6 +180,69 @@ Before deploying to mainnet:
 
 ---
 
+## Route Configuration Security Audit Checklist
+
+Use this checklist when auditing route configurations (in router-core, router-middleware,
+router-access, and the api-server) before deploying or after any route change.
+
+### Input Validation
+
+- [ ] Every route parameter (path segments, query params, headers, body fields) is
+      validated against an explicit allowlist of expected types, lengths, and formats
+- [ ] Route names and target contract addresses are validated before registration
+      (non-empty, valid Stellar contract ID format, no duplicate names)
+- [ ] Numeric inputs (amounts, limits, windows) are bounds-checked for min/max and
+      reject negative or zero values where invalid
+- [ ] String inputs are length-capped and rejected if they contain control characters
+      or unexpected encoding
+- [ ] Unknown or extra fields in request payloads are rejected rather than silently ignored
+- [ ] Validation failures return a generic error without leaking internal details
+      (stack traces, contract addresses, storage keys)
+
+### Authentication/Authorization
+
+- [ ] All sensitive route mutations (`register_route`, `update_route`, `remove_route`)
+      require admin authentication via `require_auth()`
+- [ ] router-timelock is the admin of router-core so route changes go through
+      `queue` → `execute` with a `min_delay` of at least 24 hours
+- [ ] Routes that require restricted callers use router-access role checks in
+      router-middleware `pre_call` rather than relying on the blacklist alone
+- [ ] Blacklisted addresses are denied regardless of inherited roles
+      (`has_role` returns `false`)
+- [ ] Role hierarchy has no cycles and depth stays within the 16-level limit
+- [ ] The `super_admin` is not assumed to implicitly hold all roles; required roles
+      are granted explicitly
+- [ ] api-server endpoints that expose route configuration require authentication
+      and do not allow unauthenticated writes
+
+### Rate Limiting
+
+- [ ] Per-`(route, caller)` rate limits are configured for every registered route
+- [ ] High-value routes additionally enforce a global rate limit (max total calls
+      per window) to mitigate Sybil attacks across rotating caller addresses
+- [ ] Circuit breaker `failure_threshold` and `recovery_window_seconds` are set
+      (5–15 minute recovery window as a starting point)
+- [ ] Rate-limit windows and limits are reviewed for consistency with expected
+      traffic; no route is left with unlimited calls
+- [ ] Middleware is not globally disabled in production
+      (`set_middleware_enabled(true)`)
+- [ ] `circuit_opened` events are monitored and alert on repeated trips
+
+### CORS Configuration
+
+- [ ] api-server CORS allows only explicitly listed origins; wildcard `*` is not
+      used in production
+- [ ] `Access-Control-Allow-Credentials` is not combined with a wildcard origin
+- [ ] Allowed methods are restricted to those the API actually serves
+      (e.g., `GET`, `POST`) rather than reflecting arbitrary methods
+- [ ] Allowed headers are an explicit allowlist; `Access-Control-Allow-Headers: *`
+      is not used with credentialed requests
+- [ ] Preflight (`OPTIONS`) responses do not bypass authentication or rate limiting
+- [ ] CORS origin matching is exact (scheme + host + port), not substring or
+      suffix matching that could be spoofed (e.g., `evil-example.com`)
+
+---
+
 ## Role Hierarchy and Inheritance
 
 The `router-access` contract supports a directed acyclic graph (DAG) of roles. This allows for complex permission structures where higher-level roles automatically inherit the permissions of lower-level roles.
