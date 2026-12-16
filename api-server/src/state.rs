@@ -21,6 +21,7 @@ pub struct AppState {
     pub tx_status_tx: broadcast::Sender<TransactionStatusEvent>,
     pub tx_subscribers: Arc<DashMap<String, usize>>,
     pub ws_connection_count: Arc<AtomicUsize>,
+    pub registered_route_names: Arc<DashMap<String, ()>>,
 }
 
 impl AppState {
@@ -45,6 +46,20 @@ impl AppState {
             tx_status_tx,
             tx_subscribers: Arc::new(DashMap::new()),
             ws_connection_count: Arc::new(AtomicUsize::new(0)),
+            registered_route_names: Arc::new(DashMap::new()),
+        }
+    }
+
+    /// Registers a route name, returning an error if the name is already in use.
+    pub fn register_route_name(&self, name: &str) -> Result<(), String> {
+        match self.registered_route_names.entry(name.to_string()) {
+            dashmap::mapref::entry::Entry::Occupied(_) => {
+                Err(format!("route name '{}' is already registered", name))
+            }
+            dashmap::mapref::entry::Entry::Vacant(entry) => {
+                entry.insert(());
+                Ok(())
+            }
         }
     }
 
