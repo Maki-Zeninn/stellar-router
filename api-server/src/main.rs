@@ -11,6 +11,7 @@ mod tests;
 use anyhow::{Context, Result};
 use axum::{
     extract::{DefaultBodyLimit, Path},
+    extract::DefaultBodyLimit,
     http::{header, HeaderValue, Method, Request, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -225,8 +226,10 @@ pub(crate) fn build_app(state: AppState, cors_origins: &[String]) -> Router {
             rate_limit::rate_limit_middleware,
         ))
         .layer(DefaultBodyLimit::max(1024 * 1024))
+        .layer(middleware::from_fn(cors_preflight_middleware))
         .layer(cors)
         .layer(middleware::from_fn(panic_recovery_middleware))
+        .layer(middleware::from_fn(normalize_path_middleware))
         .layer(middleware::from_fn(request_id_middleware))
         .with_state(state)
 }
@@ -331,6 +334,32 @@ pub(crate) fn content_type_for_extension(ext: &str) -> &'static str {
         "wasm" => "application/wasm",
         _ => "application/octet-stream",
     }
+/// Answers CORS preflight (`OPTIONS`) requests before they reach route
+/// dispatch or the rate limiter (Issue #1781). Without this, an `OPTIONS`
+/// request to a route that only registers `GET`/`POST` would fall through to
+/// the router and produce a 405 with no CORS headers, so browsers would see
+/// an opaque CORS failure instead of a successful preflight.
+///
+/// The response is produced here rather than by `CorsLayer` alone so that the
+/// preflight short-circuits before route dispatch; `CorsLayer` still runs
+/// outermost and adds the configured `Access-Control-Allow-Origin` value.
+async fn cors_preflight_middleware(req: Request<axum::body::Body>, next: Next) -> Response {
+    if req.method() != Method::OPTIONS {
+        return next.run(req).await;
+    }
+
+    let mut response = StatusCode::NO_CONTENT.into_response();
+    let headers = response.headers_mut();
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_METHODS,
+        HeaderValue::from_static("GET, POST, OPTIONS"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_HEADERS,
+        HeaderValue::from_static("content-type, authorization"),
+    );
+    headers.insert(header::ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("86400"));
+    response
 }
 
 /// Resolves only after `shutdown_started` has fired *and* `drain_timeout`
@@ -420,6 +449,52 @@ pub(crate) fn build_cors_layer(origins: &[String]) -> CorsLayer {
         .allow_headers(allow_headers)
 }
 
+/// Normalizes a request path by collapsing empty segments (e.g. `//users`
+/// becomes `/users`) so that route matching never sees empty segments and
+/// cannot panic (Issue #1780). Trailing slashes are preserved as a single
+/// trailing slash.
+pub(crate) fn normalize_path(path: &str) -> String {
+    let mut normalized = String::with_capacity(path.len());
+    let mut prev_was_slash = false;
+    for ch in path.chars() {
+        if ch == '/' {
+            if !prev_was_slash {
+                normalized.push(ch);
+            }
+            prev_was_slash = true;
+        } else {
+            normalized.push(ch);
+            prev_was_slash = false;
+        }
+    }
+    if normalized.is_empty() {
+        normalized.push('/');
+    }
+    normalized
+}
+
+/// Rewrites the request URI to a normalized path before route dispatch,
+/// preventing panics on empty path segments (Issue #1780).
+async fn normalize_path_middleware(mut req: Request<axum::body::Body>, next: Next) -> Response {
+    let original = req.uri().path().to_string();
+    let normalized = normalize_path(&original);
+    if normalized != original {
+        let mut parts = req.uri().clone().into_parts();
+        let query = parts.path_and_query.as_ref().and_then(|pq| pq.query());
+        let new_pq = match query {
+            Some(q) => format!("{}?{}", normalized, q),
+            None => normalized,
+        };
+        if let Ok(pq) = new_pq.parse() {
+            parts.path_and_query = Some(pq);
+            if let Ok(uri) = axum::http::Uri::from_parts(parts) {
+                *req.uri_mut() = uri;
+            }
+        }
+    }
+    next.run(req).await
+}
+
 async fn shutdown_signal() {
     let ctrl_c = async {
         tokio::signal::ctrl_c()
@@ -459,4 +534,73 @@ pub(crate) fn static_file_response(path: &std::path::Path, bytes: Vec<u8>) -> Re
         response.headers_mut().insert(header::CONTENT_TYPE, val);
     }
     response
+#[cfg(test)]
+mod router_tests {
+    use super::*;
+    use axum::body::Body;
+    use tower::ServiceExt;
+
+    fn test_state() -> AppState {
+        let rate_limiter = RateLimiter::new(RateLimitConfig {
+            max_requests: 100,
+            window: std::time::Duration::from_secs(60),
+        });
+        AppState::new(
+            "http://127.0.0.1:1".to_string(),
+            "CTEST".to_string(),
+            String::new(),
+            rate_limiter,
+            5,
+        )
+    }
+
+    #[test]
+    fn normalize_path_collapses_empty_segments() {
+        assert_eq!(normalize_path("//users"), "/users");
+        assert_eq!(normalize_path("/users//"), "/users/");
+        assert_eq!(normalize_path("///a///b//c"), "/a/b/c");
+        assert_eq!(normalize_path("/users"), "/users");
+        assert_eq!(normalize_path(""), "/");
+    }
+
+    #[tokio::test]
+    async fn empty_path_segments_do_not_panic() {
+        let app = build_app(test_state(), &["*".to_string()]);
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("//users")
+            .body(Body::empty())
+            .unwrap();
+        let response = app.oneshot(req).await.unwrap();
+        assert_ne!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[tokio::test]
+    async fn cors_preflight_returns_cors_headers() {
+        let app = build_app(test_state(), &["https://example.com".to_string()]);
+        let req = Request::builder()
+            .method(Method::OPTIONS)
+            .uri("/simulate")
+            .header(header::ORIGIN, "https://example.com")
+            .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+            .body(Body::empty())
+            .unwrap();
+        let response = app.oneshot(req).await.unwrap();
+        assert!(response.status().is_success() || response.status() == StatusCode::NO_CONTENT);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|v| v.to_str().ok()),
+            Some("https://example.com")
+        );
+        assert!(response
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_METHODS)
+            .is_some());
+        assert!(response
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_HEADERS)
+            .is_some());
+    }
 }

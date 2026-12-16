@@ -1420,6 +1420,81 @@ impl RouterMiddleware {
     ) -> Option<RateLimitState> {
         Self::rate_limit_state(env, route, caller)
     }
+
+    /// Issue #1781: handle a CORS preflight (`OPTIONS`) request.
+    ///
+    /// Returns the CORS response headers for the requested route without
+    /// touching rate limits, circuit breakers, or the call log — preflight
+    /// requests are browser-originated and must be short-circuited before
+    /// normal route dispatch. The returned `Vec<(String, String)>` is a list
+    /// of `(header_name, header_value)` pairs suitable for the router to
+    /// attach to the preflight response.
+    pub fn handle_preflight(
+        env: Env,
+        route: String,
+        origin: String,
+        request_method: String,
+        request_headers: String,
+    ) -> Vec<(String, String)> {
+        let mut headers: Vec<(String, String)> = Vec::new(&env);
+
+        // Access-Control-Allow-Origin: echo the requesting origin (or `*`
+        // when the caller did not supply one).
+        let allow_origin = if origin.is_empty() {
+            String::from_str(&env, "*")
+        } else {
+            origin
+        };
+        headers.push((String::from_str(&env, "Access-Control-Allow-Origin"), allow_origin));
+
+        // Access-Control-Allow-Methods: advertise the methods the router
+        // supports for this route.
+        headers.push((
+            String::from_str(&env, "Access-Control-Allow-Methods"),
+            String::from_str(&env, "GET, POST, PUT, DELETE, OPTIONS"),
+        ));
+
+        // Access-Control-Allow-Headers: echo the requested headers when
+        // provided, otherwise advertise the common set.
+        let allow_headers = if request_headers.is_empty() {
+            String::from_str(&env, "Content-Type, Authorization")
+        } else {
+            request_headers
+        };
+        headers.push((
+            String::from_str(&env, "Access-Control-Allow-Headers"),
+            allow_headers,
+        ));
+
+        // Access-Control-Max-Age: cache the preflight result for 24 hours.
+        headers.push((
+            String::from_str(&env, "Access-Control-Max-Age"),
+            String::from_str(&env, "86400"),
+        ));
+
+        // Vary: preflight responses depend on the Origin request header.
+        headers.push((
+            String::from_str(&env, "Vary"),
+            String::from_str(&env, "Origin"),
+        ));
+
+        // Emit an event so preflight handling is observable, mirroring the
+        // other middleware hooks. The requested method is included for
+        // diagnostics.
+        env.events().publish(
+            (Symbol::new(&env, "preflight_handled"),),
+            (route, request_method),
+        );
+
+        headers
+    }
+
+    /// Issue #1781: convenience predicate reporting whether a request method
+    /// is a CORS preflight (`OPTIONS`) request that should be short-circuited
+    /// before normal route dispatch.
+    pub fn is_preflight_request(method: String) -> bool {
+        method == String::from_str(&method.env(), "OPTIONS")
+    }
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -1625,6 +1700,127 @@ mod tests {
             result.is_err(),
             "pre_call must fail when caller has not authorised"
         );
+    }
+
+    // ── Issue #1781: CORS preflight (OPTIONS) handling ───────────────────────
+
+    #[test]
+    fn test_handle_preflight_returns_cors_headers() {
+        let (env, _admin, client) = setup();
+        let route = String::from_str(&env, "oracle/get_price");
+        let origin = String::from_str(&env, "https://app.example.com");
+        let method = String::from_str(&env, "POST");
+        let req_headers = String::from_str(&env, "Content-Type, X-Custom");
+
+        let headers = client.handle_preflight(&route, &origin, &method, &req_headers);
+
+        let find = |name: &str| -> Option<String> {
+            let key = String::from_str(&env, name);
+            headers
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| v.clone())
+        };
+
+        assert_eq!(
+            find("Access-Control-Allow-Origin"),
+            Some(origin.clone())
+        );
+        assert_eq!(
+            find("Access-Control-Allow-Methods"),
+            Some(String::from_str(&env, "GET, POST, PUT, DELETE, OPTIONS"))
+        );
+        assert_eq!(
+            find("Access-Control-Allow-Headers"),
+            Some(req_headers.clone())
+        );
+        assert_eq!(
+            find("Access-Control-Max-Age"),
+            Some(String::from_str(&env, "86400"))
+        );
+        assert_eq!(find("Vary"), Some(String::from_str(&env, "Origin")));
+    }
+
+    #[test]
+    fn test_handle_preflight_defaults_when_origin_and_headers_empty() {
+        let (env, _admin, client) = setup();
+        let route = String::from_str(&env, "oracle/get_price");
+        let origin = String::from_str(&env, "");
+        let method = String::from_str(&env, "OPTIONS");
+        let req_headers = String::from_str(&env, "");
+
+        let headers = client.handle_preflight(&route, &origin, &method, &req_headers);
+
+        let find = |name: &str| -> Option<String> {
+            let key = String::from_str(&env, name);
+            headers
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| v.clone())
+        };
+
+        assert_eq!(
+            find("Access-Control-Allow-Origin"),
+            Some(String::from_str(&env, "*"))
+        );
+        assert_eq!(
+            find("Access-Control-Allow-Headers"),
+            Some(String::from_str(&env, "Content-Type, Authorization"))
+        );
+    }
+
+    #[test]
+    fn test_handle_preflight_short_circuits_without_side_effects() {
+        let (env, admin, client) = setup();
+        let route = String::from_str(&env, "oracle/get_price");
+        // Configure a strict rate limit and circuit breaker so any accidental
+        // normal dispatch would be observable.
+        client.configure_route(&admin, &route, &1, &60, &true, &1, &60, &5, &0);
+
+        let origin = String::from_str(&env, "https://app.example.com");
+        let method = String::from_str(&env, "OPTIONS");
+        let req_headers = String::from_str(&env, "Content-Type");
+
+        let _ = client.handle_preflight(&route, &origin, &method, &req_headers);
+
+        // Preflight must not consume rate limit quota, touch the call log, or
+        // increment the total call counter.
+        assert_eq!(client.get_total_calls(), 0);
+        assert_eq!(client.get_call_log_length(&route), 0);
+        assert!(client.circuit_breaker_state(&route).is_none());
+    }
+
+    #[test]
+    fn test_handle_preflight_emits_event() {
+        let (env, _admin, client) = setup();
+        let route = String::from_str(&env, "oracle/get_price");
+        let origin = String::from_str(&env, "https://app.example.com");
+        let method = String::from_str(&env, "POST");
+        let req_headers = String::from_str(&env, "Content-Type");
+
+        client.handle_preflight(&route, &origin, &method, &req_headers);
+
+        let events = env.events().all();
+        let last_event = events.last().unwrap();
+        let topic: Symbol = last_event.1.get(0).unwrap().into_val(&env);
+        assert_eq!(topic, Symbol::new(&env, "preflight_handled"));
+        let (emitted_route, emitted_method): (String, String) = last_event.2.into_val(&env);
+        assert_eq!(emitted_route, route);
+        assert_eq!(emitted_method, method);
+    }
+
+    #[test]
+    fn test_is_preflight_request() {
+        let (env, _admin, _client) = setup();
+        assert!(RouterMiddleware::is_preflight_request(String::from_str(
+            &env, "OPTIONS"
+        )));
+        assert!(!RouterMiddleware::is_preflight_request(String::from_str(
+            &env, "GET"
+        )));
+        assert!(!RouterMiddleware::is_preflight_request(String::from_str(
+            &env, "POST"
+        )));
     }
 
     #[test]
