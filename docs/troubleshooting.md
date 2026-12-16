@@ -170,6 +170,125 @@ stellar keys fund <ACCOUNT_NAME> --network testnet
 
 ---
 
+## Route Issues
+
+Common route-related problems, organized by symptom. For the full list of error
+codes and their meanings, see [`docs/error-codes.md`](error-codes.md).
+
+### 404 — Route Not Found
+
+**Symptom:** A request returns `404` / `RouteNotFound` even though the route
+appears to be registered.
+
+**Causes and fixes:**
+
+1. Route was never registered — confirm the route exists on-chain:
+   ```bash
+   stellar contract invoke --id <ROUTER_CORE_ID> --network testnet --source admin \
+     -- get_route --path /api/v1/users
+   ```
+   If this returns `None`, register it with `register_route` first.
+
+2. Route registered on a different contract or network — verify `ROUTER_CORE_ID`
+   and `--network` match the deployment you are calling.
+
+3. Trailing slash mismatch — `/api/v1/users` and `/api/v1/users/` are distinct
+   routes. Register the exact path you intend to call, or normalize paths at the
+   edge before forwarding.
+
+4. Route was removed or expired — check `list_routes` and any TTL/expiry settings
+   on the route entry.
+
+### Case-Sensitivity Mismatches
+
+**Symptom:** A route registered as `/API/Users` is not matched by `/api/users`,
+or vice versa.
+
+**Cause:** Route paths are matched byte-for-byte and are case-sensitive.
+
+**Fix:**
+
+- Register routes using a consistent casing convention (lowercase is recommended).
+- Verify the stored path exactly:
+  ```bash
+  stellar contract invoke --id <ROUTER_CORE_ID> --network testnet --source admin \
+    -- list_routes
+  ```
+- If clients send mixed-case paths, normalize them at the gateway/proxy layer
+  before the request reaches the router.
+
+### Middleware Not Firing
+
+**Symptom:** A request succeeds, but expected middleware behaviour (auth checks,
+rate limiting, logging, header injection) does not run.
+
+**Causes and fixes:**
+
+1. Middleware not attached to the route — confirm the middleware is registered
+   for the route's path/method:
+   ```bash
+   stellar contract invoke --id <ROUTER_MIDDLEWARE_ID> --network testnet --source admin \
+     -- get_middlewares --path /api/v1/users
+   ```
+
+2. Middleware ordering — middleware runs in registration order. If an earlier
+   middleware short-circuits (e.g. returns early on auth failure), later ones
+   never execute. Inspect the order returned by `get_middlewares`.
+
+3. Route matched a different handler — a more specific route may be shadowing
+   the one you expect. List all routes and check for overlapping patterns.
+
+4. Middleware disabled or blacklisted — check the middleware's enabled flag and
+   any access-control entries in `router-access`.
+
+### OPTIONS Handling
+
+**Symptom:** `OPTIONS` preflight requests return `404` or `405`, or CORS
+preflight fails in the browser.
+
+**Causes and fixes:**
+
+1. No `OPTIONS` route registered — the router only matches methods that were
+   explicitly registered. Register an `OPTIONS` handler for the path, or handle
+   preflight at the gateway/proxy layer:
+   ```bash
+   stellar contract invoke --id <ROUTER_CORE_ID> --network testnet --source admin \
+     -- register_route --path /api/v1/users --method OPTIONS --handler <HANDLER>
+   ```
+
+2. Missing CORS headers — ensure the `OPTIONS` response includes
+   `Access-Control-Allow-Origin`, `Access-Control-Allow-Methods`, and
+   `Access-Control-Allow-Headers` as required by the client.
+
+3. Wildcard routes do not cover `OPTIONS` — a route registered for `GET`/`POST`
+   will not answer `OPTIONS` unless a wildcard or explicit `OPTIONS` entry exists.
+
+### Debugging Tips
+
+- **Enable verbose logging** — set `RUST_LOG=debug` (or `trace` for maximum
+  detail) before starting the router or exporter:
+  ```bash
+  RUST_LOG=debug cargo run
+  ```
+- **Inspect contract logs** — `stellar contract invoke` prints host events and
+  diagnostics; add `--verbose` for extra detail on failed invocations.
+- **Reproduce with curl** — isolate the router from the client and replay the
+  exact request:
+  ```bash
+  curl -v -X GET http://localhost:8080/api/v1/users
+  curl -v -X OPTIONS http://localhost:8080/api/v1/users \
+    -H "Origin: http://localhost:3000" \
+    -H "Access-Control-Request-Method: POST"
+  ```
+  Compare the status code and headers against what you expect.
+- **Check the error code** — map any returned error to its meaning in
+  [`docs/error-codes.md`](error-codes.md) before guessing at a fix.
+- **Confirm the deployed state** — `list_routes` and `get_middlewares` reflect
+  on-chain state; if they disagree with your config files, the contract was not
+  updated or you are pointing at the wrong contract ID.
+
+---
+
 ## Getting More Help
 
 - [Stellar Developer Docs](https://developers.stellar.org/docs/build/smart-contracts/overview)

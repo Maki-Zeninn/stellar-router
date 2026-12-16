@@ -26,6 +26,7 @@ fn test_app() -> Router {
         "".to_string(),
         rate_limiter,
         10,
+        false,
     );
 
     // Issue #1608: use the production router so these tests exercise the
@@ -43,6 +44,7 @@ fn test_app_with_core_contract() -> Router {
         VALID_CONTRACT_ID.to_string(),
         rate_limiter,
         10,
+        false,
     );
 
     // Issue #1608: production router, so `list_routes` takes the RPC-call
@@ -572,6 +574,7 @@ fn ws_app_state() -> AppState {
         "".to_string(),
         rate_limiter,
         10,
+        false,
     )
 }
 
@@ -1042,6 +1045,7 @@ fn test_app_with_full_layer_stack(max_requests: u32, origins: &[String]) -> Rout
         "".to_string(),
         rate_limiter,
         10,
+        false,
     );
 
     // Issue #1608: the production router itself, so layer order (rate limit
@@ -1270,6 +1274,20 @@ async fn test_simulate_i64_max_amount_at_surge_returns_non_negative_fee() {
     assert!(parsed.estimated_fees.resource_fee >= 0);
 }
 
+// ── Issue #1770: case-insensitive route matching ──────────────────────────────
+
+/// With `case_insensitive_routes` enabled, a request to `/users` must match a
+/// route registered as `/Users`.
+#[tokio::test]
+async fn test_case_insensitive_route_matching_enabled() {
+    let app = Router::new()
+        .route("/Users", get(|| async { "users" }))
+        .layer(axum::middleware::from_fn(crate::case_insensitive_path_middleware));
+
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/users")
 // ── Issue #1772: route constraint validation tests ────────────────────────────
 
 /// Helper: build a router with a single route constrained by a UUID path
@@ -1389,6 +1407,17 @@ async fn test_middleware_panic_is_converted_to_500() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(&bytes[..], b"users");
+}
+
+/// With `case_insensitive_routes` disabled (the default), a request to
+/// `/users` must not match a route registered as `/Users`.
+#[tokio::test]
+async fn test_case_insensitive_route_matching_disabled_returns_404() {
+    let app = Router::new().route("/Users", get(|| async { "users" }));
 }
 
 #[tokio::test]
@@ -1484,12 +1513,39 @@ async fn test_route_param_is_percent_decoded() {
     let resp = app
         .oneshot(
             Request::builder()
+                .uri("/users")
                 .uri("/files/my%20file.txt")
                 .body(Body::empty())
                 .unwrap(),
         )
         .await
         .unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+}
+
+// ── Issue #1774: middleware must run for OPTIONS requests ─────────────────────
+
+/// Middleware registered on the router must be invoked for OPTIONS requests,
+/// not just GET/POST.
+#[tokio::test]
+async fn test_middleware_runs_for_options_requests() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    let count = Arc::new(AtomicUsize::new(0));
+    let count_for_mw = Arc::clone(&count);
+
+    let app = Router::new()
+        .route("/thing", get(|| async { "ok" }))
+        .layer(axum::middleware::from_fn(move |req, next| {
+            let count = Arc::clone(&count_for_mw);
+            async move {
+                count.fetch_add(1, Ordering::SeqCst);
+                next.run(req).await
+            }
+        }));
     assert_eq!(resp.status(), StatusCode::OK);
 }
 
@@ -1554,12 +1610,21 @@ async fn test_static_json_file_has_application_json_content_type() {
     let resp = app
         .oneshot(
             Request::builder()
+                .method("OPTIONS")
+                .uri("/thing")
                 .uri("/static/data.json")
                 .body(Body::empty())
                 .unwrap(),
         )
         .await
         .unwrap();
+    // The route only handles GET, so OPTIONS yields 405 — but the middleware
+    // must still have executed.
+    assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(
+        count.load(Ordering::SeqCst),
+        1,
+        "middleware must run for OPTIONS requests"
     assert_eq!(resp.status(), StatusCode::OK);
 }
 

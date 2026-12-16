@@ -113,6 +113,10 @@ struct Args {
     /// Soroban RPC request timeout in seconds. Wired through to SorobanRpcClient::with_timeout.
     #[arg(long, env = "RPC_TIMEOUT_SECS", default_value = "10")]
     rpc_timeout_secs: u64,
+
+    /// Enable case-insensitive route matching (e.g. `/Users` matches `/users`).
+    #[arg(long, env = "CASE_INSENSITIVE_ROUTES", default_value_t = false)]
+    case_insensitive_routes: bool,
 }
 
 #[tokio::main]
@@ -148,6 +152,7 @@ async fn main() -> Result<()> {
         args.router_core_contract_id,
         rate_limiter,
         args.rpc_timeout_secs,
+        args.case_insensitive_routes,
     );
 
     let app = build_app(state, &args.cors_origins);
@@ -200,10 +205,11 @@ async fn main() -> Result<()> {
 /// shows up as a test failure instead of a production bug.
 pub(crate) fn build_app(state: AppState, cors_origins: &[String]) -> Router {
     let cors = build_cors_layer(cors_origins);
+    let case_insensitive_routes = state.case_insensitive_routes;
 
     let docs = SwaggerUi::new("/docs/{tail:.*}").url("/openapi.json", ApiDoc::openapi());
 
-    Router::new()
+    let mut app = Router::new()
         .route("/health", get(handlers::health))
         .route("/ready", get(handlers::ready))
         .route("/simulate", post(handlers::simulate))
@@ -211,6 +217,47 @@ pub(crate) fn build_app(state: AppState, cors_origins: &[String]) -> Router {
         .route("/routes/:name", get(get_route_decoded))
         .route("/ws", get(websocket::ws_handler))
         .route("/openapi.json", get(openapi_json))
+        .merge(docs);
+
+    // When case-insensitive route matching is enabled, normalize the request
+    // path to lowercase before routing so that e.g. `/Users` matches `/users`.
+    // This runs as the outermost layer so it sees every request first.
+    if case_insensitive_routes {
+        app = app.layer(middleware::from_fn(normalize_path_case_middleware));
+    }
+
+    // Layers are applied outermost-last: the last `.layer()` call wraps
+    // everything added before it, so it sees every request first and
+    // every response last. `rate_limit_middleware` must be innermost
+    // (added first here) so that `request_id_middleware` and `cors`
+    // wrap it — otherwise a 429 it returns bypasses CORS entirely
+    // (browsers see an opaque CORS failure instead of the 429 body) and
+    // never gets an `x-request-id`. `request_id_middleware` is applied
+    // outermost so that it observes and tags every request, including
+    // OPTIONS/CORS preflight requests, before `cors` can short-circuit them.
+    app.layer(middleware::from_fn_with_state(
+        state.clone(),
+        rate_limit::rate_limit_middleware,
+    ))
+    .layer(DefaultBodyLimit::max(1024 * 1024))
+    .layer(cors)
+    .layer(middleware::from_fn(request_id_middleware))
+    .with_state(state)
+}
+
+/// Rewrites the request URI path to lowercase so route matching is
+/// case-insensitive. Query strings are preserved unchanged.
+async fn normalize_path_case_middleware(mut req: Request<axum::body::Body>, next: Next) -> Response {
+    let path = req.uri().path().to_ascii_lowercase();
+    let query = req.uri().query().map(|q| q.to_string());
+    let new_uri = match query {
+        Some(q) => format!("{}?{}", path, q),
+        None => path,
+    };
+    if let Ok(uri) = new_uri.parse() {
+        *req.uri_mut() = uri;
+    }
+    next.run(req).await
         .merge(docs)
         // Layers are applied outermost-last: the last `.layer()` call wraps
         // everything added before it, so it sees every request first and
