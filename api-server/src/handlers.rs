@@ -257,7 +257,13 @@ pub async fn get_route(
         ));
     }
 
-    match state.rpc.get_route(&name).await {
+    let lookup_name = if state.case_insensitive_routes {
+        name.to_ascii_lowercase()
+    } else {
+        name.clone()
+    };
+
+    match state.rpc.get_route(&lookup_name).await {
         Ok(Some(entry)) => Ok((StatusCode::OK, Json(entry))),
         Ok(None) => Err((
             StatusCode::NOT_FOUND,
@@ -356,6 +362,15 @@ pub async fn list_routes(
                 Json(ErrorResponse::new(ErrorCode::RpcError, e.to_string())),
             )
         })?;
+
+    let routes = if state.case_insensitive_routes {
+        routes
+            .into_iter()
+            .map(|route| route.to_ascii_lowercase())
+            .collect()
+    } else {
+        routes
+    };
 
     info!("Returning {} routes", routes.len());
     Ok(Json(RouteListResponse { routes }))

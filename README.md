@@ -103,6 +103,12 @@ sequenceDiagram
 | `router-quote` | Configurable fee-based quote calculation and best-route selection |
 | `router-execution` | Execution coordination, retry policy, and execution event tracking |
 
+## Roadmap
+
+See [ROADMAP.md](ROADMAP.md) for the public roadmap of planned route feature
+development, including short-term goals (next 3 months), long-term goals (next
+12 months), and feature prioritization.
+
 ## Architecture
 
 ### router-core

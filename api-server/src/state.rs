@@ -21,6 +21,9 @@ pub struct AppState {
     pub tx_status_tx: broadcast::Sender<TransactionStatusEvent>,
     pub tx_subscribers: Arc<DashMap<String, usize>>,
     pub ws_connection_count: Arc<AtomicUsize>,
+    /// When true, route matching ignores case (e.g. `/Users` matches `/users`).
+    /// Defaults to false to preserve case-sensitive matching.
+    pub case_insensitive_routes: bool,
 }
 
 impl AppState {
@@ -30,6 +33,24 @@ impl AppState {
         router_core_contract_id: String,
         rate_limiter: RateLimiter,
         rpc_timeout_secs: u64,
+    ) -> Self {
+        Self::new_with_case_insensitive_routes(
+            rpc_url,
+            execution_contract_id,
+            router_core_contract_id,
+            rate_limiter,
+            rpc_timeout_secs,
+            false,
+        )
+    }
+
+    pub fn new_with_case_insensitive_routes(
+        rpc_url: String,
+        execution_contract_id: String,
+        router_core_contract_id: String,
+        rate_limiter: RateLimiter,
+        rpc_timeout_secs: u64,
+        case_insensitive_routes: bool,
     ) -> Self {
         let (tx_status_tx, _) = broadcast::channel(1000);
         Self {
@@ -45,7 +66,14 @@ impl AppState {
             tx_status_tx,
             tx_subscribers: Arc::new(DashMap::new()),
             ws_connection_count: Arc::new(AtomicUsize::new(0)),
+            case_insensitive_routes,
         }
+    }
+
+    /// Builder-style setter for enabling case-insensitive route matching.
+    pub fn with_case_insensitive_routes(mut self, enabled: bool) -> Self {
+        self.case_insensitive_routes = enabled;
+        self
     }
 
     /// Publishes a status event to every `/ws` client subscribed to
