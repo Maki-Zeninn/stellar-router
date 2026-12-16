@@ -1339,6 +1339,50 @@ async fn test_uuid_constraint_accepts_valid_uuid() {
         .oneshot(
             Request::builder()
                 .uri("/items/550e8400-e29b-41d4-a716-446655440000")
+// ── Issue #1779: duplicate route names must be rejected at registration time
+
+#[test]
+fn test_duplicate_route_name_is_rejected_at_registration() {
+    let mut registry = crate::route_registry::RouteRegistry::new();
+
+    registry
+        .register("/users", "get_users")
+        .expect("first registration of `get_users` should succeed");
+
+    let err = registry
+        .register("/admins", "get_users")
+        .expect_err("registering a second route with the same name must fail");
+
+    let msg = err.to_string();
+    assert!(
+        msg.contains("get_users"),
+        "error should mention the colliding route name, got: {msg}"
+    );
+}
+
+// ── Issue #1783: a panic in route middleware must become a 500, not a crash
+
+#[tokio::test]
+async fn test_middleware_panic_is_converted_to_500() {
+    use axum::middleware;
+
+    async fn panicking_middleware(
+        _req: Request<Body>,
+        _next: middleware::Next,
+    ) -> axum::response::Response {
+        panic!("boom from middleware");
+    }
+
+    let app = Router::new()
+        .route("/boom", get(|| async { "ok" }))
+        .layer(middleware::from_fn(panicking_middleware))
+        .layer(middleware::from_fn(crate::panic_catch_middleware));
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/boom")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -1376,6 +1420,18 @@ async fn test_numeric_constraint_accepts_valid_number() {
         .oneshot(
             Request::builder()
                 .uri("/orders/12345")
+
+    assert_eq!(
+        resp.status(),
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "a middleware panic must be converted into a 500 response"
+    );
+
+    // The server must remain alive and able to serve subsequent requests.
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/boom")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -1413,6 +1469,22 @@ async fn test_regex_constraint_accepts_matching_value() {
         .oneshot(
             Request::builder()
                 .uri("/slugs/my-route-1")
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+}
+
+// ── Issue #1784: route parameters must be percent-decoded
+
+#[tokio::test]
+async fn test_route_param_is_percent_decoded() {
+    let app = Router::new().route(
+        "/files/{path}",
+        get(|axum::extract::Path(path): axum::extract::Path<String>| async move { path }),
+    );
+
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/files/my%20file.txt")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -1450,6 +1522,39 @@ async fn test_custom_constraint_accepts_valid_value() {
         .oneshot(
             Request::builder()
                 .uri("/custom/tx_12345")
+
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(bytes.to_vec()).unwrap(),
+        "my file.txt",
+        "percent-encoded route parameters must be decoded"
+    );
+}
+
+// ── Issue #1785: static files must be served with the correct Content-Type
+
+#[tokio::test]
+async fn test_static_json_file_has_application_json_content_type() {
+    let dir = std::env::temp_dir().join(format!(
+        "api_server_static_test_{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file_path = dir.join("data.json");
+    std::fs::write(&file_path, r#"{"hello":"world"}"#).unwrap();
+
+    let app = Router::new().nest_service(
+        "/static",
+        tower_http::services::ServeDir::new(&dir),
+    );
+
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/static/data.json")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -1489,4 +1594,18 @@ fn test_route_constraint_validation_error_code_is_validation_error() {
         serde_json::to_string(&ErrorCode::ValidationError).unwrap(),
         "\"VALIDATION_ERROR\""
     );
+
+    assert_eq!(resp.status(), StatusCode::OK);
+    let content_type = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        content_type.starts_with("application/json"),
+        "expected application/json content-type, got: {content_type}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

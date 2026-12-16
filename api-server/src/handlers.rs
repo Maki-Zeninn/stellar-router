@@ -1,6 +1,7 @@
 use axum::{
     extract::{Path, State},
-    http::StatusCode,
+    http::{header, HeaderValue, StatusCode},
+    http::{HeaderMap, HeaderValue, Method, StatusCode},
     response::IntoResponse,
     Json,
 };
@@ -232,6 +233,21 @@ pub async fn get_route(
     State(state): State<AppState>,
     Path(name): Path<String>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)> {
+    let name = match percent_decode(&name) {
+        Ok(decoded) => decoded,
+        Err(message) => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(ErrorResponse::with_field(
+                    ErrorCode::ValidationError,
+                    message,
+                    "name",
+                )),
+            ));
+        }
+    };
+
+    let name = normalize_route_name(&name);
     if let Err(message) = validate_route_name(&name) {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -273,18 +289,122 @@ pub async fn get_route(
     }
 }
 
+/// Percent-decodes a route parameter value (e.g. `my%20file.txt` -> `my file.txt`).
+///
+/// Returns an error message when the input contains a malformed escape
+/// sequence (a `%` not followed by two hex digits) or when the decoded bytes
+/// are not valid UTF-8.
+pub fn percent_decode(input: &str) -> Result<String, String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err("invalid percent-encoding in route parameter".to_string());
+            }
+            let hi = hex_value(bytes[i + 1]);
+            let lo = hex_value(bytes[i + 2]);
+            match (hi, lo) {
+                (Some(hi), Some(lo)) => {
+                    out.push((hi << 4) | lo);
+                    i += 3;
+                }
+                _ => return Err("invalid percent-encoding in route parameter".to_string()),
+            }
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| "invalid UTF-8 in route parameter".to_string())
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Maps a file extension (without the leading dot, case-insensitive) to a
+/// MIME type suitable for the `Content-Type` response header.
+pub fn mime_type_for_extension(ext: &str) -> &'static str {
+    match ext.to_ascii_lowercase().as_str() {
+        "json" => "application/json",
+        "html" | "htm" => "text/html",
+        "css" => "text/css",
+        "js" | "mjs" => "application/javascript",
+        "txt" => "text/plain",
+        "xml" => "application/xml",
+        "csv" => "text/csv",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "ico" => "image/x-icon",
+        "wasm" => "application/wasm",
+        "pdf" => "application/pdf",
+        "woff" => "font/woff",
+        "woff2" => "font/woff2",
+        "ttf" => "font/ttf",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Serves a static file's contents with a `Content-Type` header derived from
+/// the file extension (e.g. `.json` -> `application/json`).
+pub fn static_file_response(path: &str, contents: Vec<u8>) -> impl IntoResponse {
+    let ext = std::path::Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("");
+    let mime = mime_type_for_extension(ext);
+    let mut response = (StatusCode::OK, contents).into_response();
+    if let Ok(value) = HeaderValue::from_str(mime) {
+        response.headers_mut().insert(header::CONTENT_TYPE, value);
+    }
+    response
+}
+
+/// Converts a caught panic payload into a 500 `ErrorResponse` so middleware
+/// panics surface as a JSON error instead of crashing the server.
+pub fn panic_response(payload: &(dyn std::any::Any + Send)) -> (StatusCode, Json<ErrorResponse>) {
+    let detail = if let Some(msg) = payload.downcast_ref::<&str>() {
+        (*msg).to_string()
+    } else if let Some(msg) = payload.downcast_ref::<String>() {
+        msg.clone()
+    } else {
+        "unknown panic".to_string()
+    };
+    error!("Caught panic while handling request: {}", detail);
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(ErrorResponse::new(
+            ErrorCode::InternalError,
+            "internal server error",
+        )),
+    )
+}
+
 /// Keep API route lookup validation aligned with router-core's route-name
 /// policy. The contract accepts 1–64 ASCII alphanumeric, '-' or '/' bytes.
 /// A slash must be percent-encoded by HTTP clients when it appears inside the
 /// path parameter so the router still receives it as one name segment.
 fn validate_route_name(name: &str) -> Result<(), String> {
-    if name.is_empty() {
+    // Tolerate empty path segments (e.g. `//users`) by normalizing them away
+    // instead of panicking or rejecting the request outright.
+    let normalized = normalize_route_name(name);
+    if normalized.is_empty() {
         return Err("route name must not be empty".to_string());
     }
-    if name.len() > 64 {
+    if normalized.len() > 64 {
         return Err("route name must be at most 64 characters".to_string());
     }
-    if name
+    if normalized
         .bytes()
         .all(|byte| matches!(byte, b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'/'))
     {
@@ -294,9 +414,78 @@ fn validate_route_name(name: &str) -> Result<(), String> {
     }
 }
 
+/// Collapses repeated slashes and trims leading/trailing slashes so that
+/// requests containing empty path segments (e.g. `//users`) are handled
+/// gracefully rather than causing a panic during route matching.
+fn normalize_route_name(name: &str) -> String {
+    name.split('/')
+        .filter(|segment| !segment.is_empty())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Handles CORS preflight (`OPTIONS`) requests for API routes.
+///
+/// Returns the appropriate CORS headers so browsers can complete preflight
+/// checks without the request falling through to an unhandled route.
+pub async fn cors_preflight() -> impl IntoResponse {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "access-control-allow-origin",
+        HeaderValue::from_static("*"),
+    );
+    headers.insert(
+        "access-control-allow-methods",
+        HeaderValue::from_static("GET, POST, OPTIONS"),
+    );
+    headers.insert(
+        "access-control-allow-headers",
+        HeaderValue::from_static("content-type, authorization"),
+    );
+    headers.insert(
+        "access-control-max-age",
+        HeaderValue::from_static("86400"),
+    );
+    (StatusCode::NO_CONTENT, headers)
+}
+
+/// Returns whether the given HTTP method is a CORS preflight request.
+pub fn is_preflight(method: &Method) -> bool {
+    method == Method::OPTIONS
+}
+
 #[cfg(test)]
 mod route_name_tests {
-    use super::validate_route_name;
+    use super::{
+        mime_type_for_extension, percent_decode, validate_route_name,
+    };
+
+    #[test]
+    fn percent_decodes_route_parameter() {
+        assert_eq!(percent_decode("my%20file.txt").unwrap(), "my file.txt");
+        assert_eq!(percent_decode("dex%2Fv1").unwrap(), "dex/v1");
+        assert_eq!(percent_decode("plain").unwrap(), "plain");
+    }
+
+    #[test]
+    fn rejects_invalid_percent_encoding() {
+        assert!(percent_decode("bad%2").is_err());
+        assert!(percent_decode("bad%zz").is_err());
+    }
+
+    #[test]
+    fn maps_common_extensions_to_mime_types() {
+        assert_eq!(mime_type_for_extension("json"), "application/json");
+        assert_eq!(mime_type_for_extension("JSON"), "application/json");
+        assert_eq!(mime_type_for_extension("html"), "text/html");
+        assert_eq!(mime_type_for_extension("css"), "text/css");
+        assert_eq!(mime_type_for_extension("js"), "application/javascript");
+        assert_eq!(mime_type_for_extension("txt"), "text/plain");
+        assert_eq!(mime_type_for_extension("png"), "image/png");
+        assert_eq!(mime_type_for_extension("unknown"), "application/octet-stream");
+    }
+    use super::{is_preflight, normalize_route_name, validate_route_name};
+    use axum::http::Method;
 
     #[test]
     fn rejects_empty_route_name() {
@@ -316,6 +505,21 @@ mod route_name_tests {
     #[test]
     fn accepts_router_core_route_name_characters() {
         assert!(validate_route_name("dex/v1-quote").is_ok());
+    }
+
+    #[test]
+    fn tolerates_empty_path_segments() {
+        assert_eq!(normalize_route_name("//users"), "users");
+        assert_eq!(normalize_route_name("/users//"), "users");
+        assert_eq!(normalize_route_name("dex//v1-quote"), "dex/v1-quote");
+        assert!(validate_route_name("//users").is_ok());
+    }
+
+    #[test]
+    fn detects_cors_preflight_requests() {
+        assert!(is_preflight(&Method::OPTIONS));
+        assert!(!is_preflight(&Method::GET));
+        assert!(!is_preflight(&Method::POST));
     }
 }
 
