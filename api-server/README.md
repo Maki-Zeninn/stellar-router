@@ -4,6 +4,15 @@ Off-chain API server for stellar-router providing transaction simulation and rea
 
 ## Features
 
+### Response compression middleware
+
+HTTP responses are served through `tower-http` `CompressionLayer` with
+content-negotiation based on the client's `Accept-Encoding` header. Supported
+encodings are **gzip**, **br** (Brotli), and **deflate**. The layer only
+compresses compressible content types and skips small/already-compressed
+payloads, reducing bandwidth for JSON route/simulation responses without
+changing response bodies.
+
 ### Transaction Simulation Endpoint (`/simulate`)
 
 Allows developers to preview transaction outcomes before execution.
