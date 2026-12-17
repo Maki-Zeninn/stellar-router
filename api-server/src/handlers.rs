@@ -522,6 +522,38 @@ mod route_name_tests {
     }
 
     #[test]
+    fn normalizes_trailing_slash_in_route_name() {
+        // Trailing slashes are treated as empty segments and trimmed.
+        assert_eq!(normalize_route_name("users/"), "users");
+        assert_eq!(normalize_route_name("users///"), "users");
+        assert_eq!(normalize_route_name("/dex/v1/"), "dex/v1");
+        assert!(validate_route_name("users/").is_ok());
+    }
+
+    #[test]
+    fn rejects_route_names_with_special_characters() {
+        // Only ASCII alphanumerics, '-' and '/' are allowed.
+        for bad in ["users?admin=1", "users name", "users%20name", "users*", "users#1", "users@v1", "users.v1"] {
+            assert!(validate_route_name(bad).is_err(), "expected rejection for {bad}");
+        }
+    }
+
+    #[test]
+    fn rejects_unicode_route_names() {
+        // Route names are ASCII-only; Unicode must be rejected rather than
+        // silently accepted or mis-matched.
+        assert!(validate_route_name("usérs").is_err());
+        assert!(validate_route_name("route-🚀").is_err());
+        assert!(validate_route_name("路径").is_err());
+    }
+
+    #[test]
+    fn percent_decode_rejects_invalid_utf8() {
+        // %FF is not valid UTF-8 on its own.
+        assert!(percent_decode("%ff").is_err());
+    }
+
+    #[test]
     fn detects_cors_preflight_requests() {
         assert!(is_preflight(&Method::OPTIONS));
         assert!(!is_preflight(&Method::GET));
