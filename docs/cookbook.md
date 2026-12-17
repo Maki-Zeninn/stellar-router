@@ -79,7 +79,125 @@ stellar contract invoke --id <CORE_ID> --network testnet --source user \
 
 ---
 
-## 2. Access Control Setup
+## 2. Route Groups and Nested Dependencies
+
+Organise a multi-contract DeFi protocol using slash-delimited name groups and
+the dependency graph. For a deeper explanation of both patterns see
+[`docs/route-groups-and-nesting.md`](route-groups-and-nesting.md).
+
+### Register an oracle group
+
+```bash
+# Two entry points on the same oracle contract, grouped under "oracle/"
+stellar contract invoke --id <CORE_ID> --network testnet --source admin \
+  -- register_route \
+  --caller <ADMIN> \
+  --name oracle/spot \
+  --address <ORACLE_CONTRACT_ID> \
+  --metadata '{"description": "Spot price oracle", "tags": ["oracle", "price"], "owner": "<ADMIN>"}'
+
+stellar contract invoke --id <CORE_ID> --network testnet --source admin \
+  -- register_route \
+  --caller <ADMIN> \
+  --name oracle/twap \
+  --address <ORACLE_CONTRACT_ID> \
+  --metadata '{"description": "TWAP price oracle", "tags": ["oracle", "twap"], "owner": "<ADMIN>"}'
+```
+
+### Register an AMM group with a nested multi-hop route
+
+```bash
+# Leaf routes — independent AMM pools
+stellar contract invoke --id <CORE_ID> --network testnet --source admin \
+  -- register_route --caller <ADMIN> \
+  --name amm/usdc_xlm --address <AMM_USDC_XLM_ID>
+
+stellar contract invoke --id <CORE_ID> --network testnet --source admin \
+  -- register_route --caller <ADMIN> \
+  --name amm/xlm_btc --address <AMM_XLM_BTC_ID>
+
+# Composite route that nests the two legs
+stellar contract invoke --id <CORE_ID> --network testnet --source admin \
+  -- register_route --caller <ADMIN> \
+  --name amm/usdc_btc_multihop --address <MULTIHOP_CONTRACT_ID>
+
+# Declare the dependency edges (must be called after all routes are registered)
+stellar contract invoke --id <CORE_ID> --network testnet --source admin \
+  -- set_route_dependencies \
+  --caller <ADMIN> \
+  --name amm/usdc_btc_multihop \
+  --deps '["amm/usdc_xlm", "amm/xlm_btc"]'
+```
+
+`amm/usdc_xlm` and `amm/xlm_btc` are now protected: removing either one while
+`amm/usdc_btc_multihop` is registered returns `RouteInUse`.
+
+### Resolve a nested route with its full dependency chain
+
+```bash
+stellar contract invoke --id <CORE_ID> --network testnet --source user \
+  -- resolve_with_dependencies --name amm/usdc_btc_multihop
+```
+
+The response maps every route in the chain (`amm/usdc_btc_multihop`,
+`amm/usdc_xlm`, `amm/xlm_btc`) to its resolved address in a single call.
+
+### Add convenience aliases for grouped routes
+
+```bash
+stellar contract invoke --id <CORE_ID> --network testnet --source admin \
+  -- add_alias --caller <ADMIN> \
+  --existing_name oracle/spot --alias_name price
+
+stellar contract invoke --id <CORE_ID> --network testnet --source admin \
+  -- add_alias --caller <ADMIN> \
+  --existing_name amm/usdc_btc_multihop --alias_name usdc_btc
+
+# Callers can now use the short alias
+stellar contract invoke --id <CORE_ID> --network testnet --source user \
+  -- resolve --name price
+
+stellar contract invoke --id <CORE_ID> --network testnet --source user \
+  -- resolve --name usdc_btc
+```
+
+### Inspect group membership and dependencies
+
+```bash
+# List every registered route — group members appear together by prefix
+stellar contract invoke --id <CORE_ID> --network testnet --source user \
+  -- get_all_routes
+
+# Direct dependencies of the composite route
+stellar contract invoke --id <CORE_ID> --network testnet --source user \
+  -- get_dependencies --name amm/usdc_btc_multihop
+
+# Reverse: which routes depend on a specific leg
+stellar contract invoke --id <CORE_ID> --network testnet --source user \
+  -- get_dependents --name amm/usdc_xlm
+```
+
+### Remove a nested route safely
+
+Remove dependants before base routes; the router rejects removal of any route
+that still has registered dependants:
+
+```bash
+# Remove the composite route first
+stellar contract invoke --id <CORE_ID> --network testnet --source admin \
+  -- remove_route --caller <ADMIN> --name amm/usdc_btc_multihop
+
+# Now the leaf routes can be removed
+stellar contract invoke --id <CORE_ID> --network testnet --source admin \
+  -- remove_route --caller <ADMIN> --name amm/usdc_xlm
+
+stellar contract invoke --id <CORE_ID> --network testnet --source admin \
+  -- remove_route --caller <ADMIN> --name amm/xlm_btc
+```
+
+---
+
+## 3. Access Control Setup
 
 Create a role hierarchy (super-admin `→` protocol-admin `→` route-manager), grant roles with expiry, and blacklist a compromised address.
 
@@ -140,7 +258,7 @@ stellar contract invoke --id <ACCESS_ID> --network testnet --source admin \
 
 ---
 
-## 3. Rate-Limited Route with Circuit Breaker
+## 4. Rate-Limited Route with Circuit Breaker
 
 Configure middleware for a high-traffic route with rate limiting and automatic circuit breaker that opens after repeated failures.
 
@@ -197,7 +315,7 @@ stellar contract invoke --id <MIDDLEWARE_ID> --network testnet --source admin \
 
 ---
 
-## 4. Timelocked Admin Operations
+## 5. Timelocked Admin Operations
 
 Queue an admin transfer with a 24-hour delay, execute after the ETA, and emergency cancel.
 
@@ -252,7 +370,7 @@ There is no bulk cancel; list pending operations with
 
 ---
 
-## 5. Quote Comparison & Batched Execution
+## 6. Quote Comparison & Batched Execution
 
 Compare quotes across routes, pick the best one, and execute a batch of calls via multicall.
 
