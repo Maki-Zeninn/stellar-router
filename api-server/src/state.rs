@@ -14,8 +14,6 @@ pub const MAX_SUBSCRIPTIONS_PER_CONNECTION: usize = 100;
 #[derive(Clone)]
 pub struct AppState {
     pub rpc: SorobanRpcClient,
-    #[allow(dead_code)]
-    pub execution_contract_id: String,
     pub router_core_contract_id: String,
     pub rate_limiter: RateLimiter,
     pub tx_status_tx: broadcast::Sender<TransactionStatusEvent>,
@@ -30,14 +28,12 @@ pub struct AppState {
 impl AppState {
     pub fn new(
         rpc_url: String,
-        execution_contract_id: String,
         router_core_contract_id: String,
         rate_limiter: RateLimiter,
         rpc_timeout_secs: u64,
     ) -> Self {
         Self::new_with_case_insensitive_routes(
             rpc_url,
-            execution_contract_id,
             router_core_contract_id,
             rate_limiter,
             rpc_timeout_secs,
@@ -47,7 +43,6 @@ impl AppState {
 
     pub fn new_with_case_insensitive_routes(
         rpc_url: String,
-        execution_contract_id: String,
         router_core_contract_id: String,
         rate_limiter: RateLimiter,
         rpc_timeout_secs: u64,
@@ -61,7 +56,6 @@ impl AppState {
                 rpc_timeout_secs,
             ),
 
-            execution_contract_id,
             router_core_contract_id,
             rate_limiter,
             tx_status_tx,

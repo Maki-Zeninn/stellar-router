@@ -18,8 +18,12 @@
 //! - `circuit_closed` — Circuit breaker closed after successful recovery
 //! - `middleware_enabled` — Global middleware enabled/disabled
 //! - `call_log_cleared` — Call log cleared for route
-//! - `rate_limit_throttled` / `rate_limit_exceeded` — Limit exceeded under the
-//!   `Throttle` / `LogOnly` strategy
+//! - `rate_limit_throttled` — Rate limit exceeded under Throttle strategy (call still allowed)
+//! - `rate_limit_exceeded` — Rate limit exceeded under LogOnly strategy (call still allowed)
+//! - `rate_limit_strategy_set` — Rate limit exceeded-response strategy changed for a route
+//! - `caller_rate_limit_set` — Per-caller rate limit override configured for a route
+//! - `caller_rate_limit_removed` — Per-caller rate limit override removed for a route
+//! - `guard_reset` — Reentrancy guard manually cleared by admin
 //! - `circuit_reset` — Circuit breaker manually reset for a route via `reset_circuit_breaker`
 //! - `rate_limit_reset` — A caller's rate limit counter manually reset via `reset_rate_limit`
 //! - `admin_transferred` — Admin transferred to new address
@@ -45,16 +49,26 @@ use soroban_sdk::{
 
 #[contracttype]
 pub enum DataKey {
+    /// The contract admin address.
     Admin,
-    RouteCallState(String), // route_name -> RouteCallState
-    RouteConfig(String),    // route_name -> RouteConfig
+    /// route_name -> RouteCallState (per-route rate limit + circuit breaker state)
+    RouteCallState(String),
+    /// route_name -> RouteConfig
+    RouteConfig(String),
+    /// Whether the middleware is globally enabled.
     GlobalEnabled,
+    /// Running count of total pre_call invocations.
     TotalCalls,
-    CallLog(String),                  // route_name -> CallLogState
-    ConfiguredRoutes,                 // Vec<String>
-    CallLogSummary(String),           // route_name -> CallLogSummary
-    RateLimitStrategy(String),        // route_name -> RateLimitStrategy
-    CallerRateLimit(String, Address), // (route, caller) -> CallerRateLimitConfig
+    /// route_name -> CallLogState
+    CallLog(String),
+    /// Vec<String> of configured route names.
+    ConfiguredRoutes,
+    /// route_name -> CallLogSummary
+    CallLogSummary(String),
+    /// route_name -> RateLimitStrategy
+    RateLimitStrategy(String),
+    /// (route, caller) -> CallerRateLimitConfig
+    CallerRateLimit(String, Address),
     /// Timestamp of the last rate limit pruning for a route (to throttle O(n) pruning operations).
     LastRateLimitPrune(String), // route_name -> u64
     /// Issue #1634: set by a successful `pre_call(caller, route)` and
