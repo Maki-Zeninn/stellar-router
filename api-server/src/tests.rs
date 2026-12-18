@@ -1296,9 +1296,10 @@ fn uuid_constraint_app() -> Router {
     Router::new().route(
         "/items/{id}",
         get(|axum::extract::Path(id): axum::extract::Path<String>| async move {
-            match uuid::Uuid::parse_str(&id) {
-                Ok(_) => (StatusCode::OK, "ok"),
-                Err(_) => (StatusCode::BAD_REQUEST, "invalid uuid"),
+            if crate::is_valid_uuid_param(&id) {
+                (StatusCode::OK, "ok")
+            } else {
+                (StatusCode::BAD_REQUEST, "invalid uuid")
             }
         }),
     )
@@ -1357,6 +1358,57 @@ async fn test_uuid_constraint_accepts_valid_uuid() {
         .oneshot(
             Request::builder()
                 .uri("/items/550e8400-e29b-41d4-a716-446655440000")
+// ── Issue #1730: UUID constraints must accept every valid UUID format ────────
+
+#[test]
+fn test_uuid_param_accepts_all_valid_formats() {
+    use crate::is_valid_uuid_param;
+
+    for valid in [
+        "550e8400-e29b-41d4-a716-446655440000",
+        "550E8400-E29B-41D4-A716-446655440000",
+        "550E8400-e29b-41D4-a716-446655440000",
+        "{550e8400-e29b-41d4-a716-446655440000}",
+        "{550E8400-E29B-41D4-A716-446655440000}",
+        "550e8400e29b41d4a716446655440000",
+        "urn:uuid:550e8400-e29b-41d4-a716-446655440000",
+    ] {
+        assert!(is_valid_uuid_param(valid), "{valid:?} must be accepted");
+    }
+    for invalid in [
+        "",
+        "not-a-uuid",
+        "550e8400-e29b-41d4-a716",
+        "{550e8400-e29b-41d4-a716-446655440000",
+        " 550e8400-e29b-41d4-a716-446655440000",
+        "zzzzzzzz-zzzz-zzzz-zzzz-zzzzzzzzzzzz",
+    ] {
+        assert!(!is_valid_uuid_param(invalid), "{invalid:?} must be rejected");
+    }
+}
+
+#[tokio::test]
+async fn test_uuid_constraint_accepts_uppercase_and_braced_uuids() {
+    let app = uuid_constraint_app();
+    for valid in [
+        "550E8400-E29B-41D4-A716-446655440000",
+        "%7B550e8400-e29b-41d4-a716-446655440000%7D",
+        "%7B550E8400-E29B-41D4-A716-446655440000%7D",
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/items/{valid}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{valid:?} must be accepted");
+    }
+}
+
 // ── Issue #1779: duplicate route names must be rejected at registration time
 
 #[test]

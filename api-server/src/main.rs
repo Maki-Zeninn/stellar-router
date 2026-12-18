@@ -349,6 +349,16 @@ pub(crate) fn percent_decode_param(raw: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// UUID route-parameter constraint (Issue #1730).
+///
+/// Accepts every valid textual UUID form, in any letter case: hyphenated
+/// (`550e8400-e29b-41d4-a716-446655440000`), braced
+/// (`{550e8400-e29b-41d4-a716-446655440000}`), simple (32 hex digits) and URN
+/// (`urn:uuid:...`). Surrounding whitespace is not accepted.
+pub(crate) fn is_valid_uuid_param(raw: &str) -> bool {
+    uuid::Uuid::try_parse(raw).is_ok()
+}
+
 /// Handler for `/routes/:name` that percent-decodes the `name` parameter
 /// before delegating to `handlers::get_route` (Issue #1784).
 async fn get_route_decoded(
