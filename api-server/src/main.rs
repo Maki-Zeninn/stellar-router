@@ -23,6 +23,7 @@ use std::net::SocketAddr;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use tower_http::cors::{AllowOrigin, CorsLayer};
+use tower_http::normalize_path::NormalizePath;
 use tracing::{info, info_span, warn, Instrument};
 
 use utoipa::OpenApi;
@@ -155,7 +156,7 @@ async fn main() -> Result<()> {
         args.case_insensitive_routes,
     );
 
-    let app = build_app(state, &args.cors_origins);
+    let app = with_trailing_slash_normalization(build_app(state, &args.cors_origins));
 
     let addr: SocketAddr = args
         .listen
@@ -181,7 +182,9 @@ async fn main() -> Result<()> {
 
     let serve = axum::serve(
         listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
+        axum::ServiceExt::<Request<axum::body::Body>>::into_make_service_with_connect_info::<
+            SocketAddr,
+        >(app),
     )
     .with_graceful_shutdown(shutdown);
 
@@ -279,6 +282,16 @@ async fn normalize_path_case_middleware(mut req: Request<axum::body::Body>, next
         .layer(middleware::from_fn(normalize_path_middleware))
         .layer(middleware::from_fn(request_id_middleware))
         .with_state(state)
+}
+
+/// Wraps the router so a trailing slash is trimmed before route matching
+/// (Issue #1727): `/users/` reaches the route registered as `/users`.
+///
+/// This has to wrap the whole `Router`: middleware added with `Router::layer`
+/// runs after routing, so rewriting the path there cannot change which route
+/// matches.
+pub(crate) fn with_trailing_slash_normalization(app: Router) -> NormalizePath<Router> {
+    NormalizePath::trim_trailing_slash(app)
 }
 
 /// Registers a named route, rejecting duplicate route names at registration
@@ -608,6 +621,32 @@ mod router_tests {
         assert_eq!(normalize_path("///a///b//c"), "/a/b/c");
         assert_eq!(normalize_path("/users"), "/users");
         assert_eq!(normalize_path(""), "/");
+    }
+
+    #[tokio::test]
+    async fn trailing_slash_matches_the_route_without_it() {
+        for uri in ["/health", "/health/", "/health//", "/routes/", "/health/?verbose=1"] {
+            let app = with_trailing_slash_normalization(build_app(test_state(), &["*".to_string()]));
+            let req = Request::builder()
+                .method(Method::GET)
+                .uri(uri)
+                .body(Body::empty())
+                .unwrap();
+            let response = app.oneshot(req).await.unwrap();
+            assert_ne!(response.status(), StatusCode::NOT_FOUND, "GET {uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn trimming_a_slash_does_not_match_unknown_routes() {
+        let app = with_trailing_slash_normalization(build_app(test_state(), &["*".to_string()]));
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/does-not-exist/")
+            .body(Body::empty())
+            .unwrap();
+        let response = app.oneshot(req).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]
