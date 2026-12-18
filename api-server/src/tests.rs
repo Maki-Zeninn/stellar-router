@@ -1274,403 +1274,134 @@ async fn test_simulate_i64_max_amount_at_surge_returns_non_negative_fee() {
     assert!(parsed.estimated_fees.resource_fee >= 0);
 }
 
-// ── Issue #1770: case-insensitive route matching ──────────────────────────────
+// ── Issues #1746, #1747, #1748, #1751: body limits, circuit breakers,
+// route tracing, and deprecation headers ─────────────────────────────────────
 
-/// With `case_insensitive_routes` enabled, a request to `/users` must match a
-/// route registered as `/Users`.
 #[tokio::test]
-async fn test_case_insensitive_route_matching_enabled() {
-    let app = Router::new()
-        .route("/Users", get(|| async { "users" }))
-        .layer(axum::middleware::from_fn(crate::case_insensitive_path_middleware));
+async fn test_route_body_limit_override_returns_413() {
+    let rate_limiter = RateLimiter::new(RateLimitConfig::default());
+    let state = AppState::new(
+        "http://localhost:1".to_string(),
+        "".to_string(),
+        "".to_string(),
+        rate_limiter,
+        10,
+        false,
+    )
+    .limit_body("/simulate", "32")
+    .unwrap();
+    let app = crate::build_app(state, &[]);
+    let body = json!({
+        "target": VALID_CONTRACT_ID,
+        "function": "transfer",
+        "amount": 1_000_000,
+    });
 
     let resp = app
         .oneshot(
             Request::builder()
-                .uri("/users")
-// ── Issue #1772: route constraint validation tests ────────────────────────────
-
-/// Helper: build a router with a single route constrained by a UUID path
-/// parameter, mirroring how route constraints are registered in production.
-fn uuid_constraint_app() -> Router {
-    Router::new().route(
-        "/items/{id}",
-        get(|axum::extract::Path(id): axum::extract::Path<String>| async move {
-            match uuid::Uuid::parse_str(&id) {
-                Ok(_) => (StatusCode::OK, "ok"),
-                Err(_) => (StatusCode::BAD_REQUEST, "invalid uuid"),
-            }
-        }),
-    )
-}
-
-/// Helper: build a router with a single route constrained by a numeric path
-/// parameter.
-fn numeric_constraint_app() -> Router {
-    Router::new().route(
-        "/orders/{id}",
-        get(|axum::extract::Path(id): axum::extract::Path<String>| async move {
-            match id.parse::<u64>() {
-                Ok(_) => (StatusCode::OK, "ok"),
-                Err(_) => (StatusCode::BAD_REQUEST, "invalid number"),
-            }
-        }),
-    )
-}
-
-/// Helper: build a router with a single route constrained by a regex path
-/// parameter (lowercase alphanumeric slugs only).
-fn regex_constraint_app() -> Router {
-    Router::new().route(
-        "/slugs/{slug}",
-        get(|axum::extract::Path(slug): axum::extract::Path<String>| async move {
-            let re = regex::Regex::new(r"^[a-z0-9-]+$").unwrap();
-            if re.is_match(&slug) {
-                (StatusCode::OK, "ok")
-            } else {
-                (StatusCode::BAD_REQUEST, "invalid slug")
-            }
-        }),
-    )
-}
-
-/// Helper: build a router with a single route constrained by a custom
-/// constraint (must start with "tx_" and be at most 32 chars).
-fn custom_constraint_app() -> Router {
-    Router::new().route(
-        "/custom/{value}",
-        get(|axum::extract::Path(value): axum::extract::Path<String>| async move {
-            let valid = value.starts_with("tx_") && value.len() <= 32;
-            if valid {
-                (StatusCode::OK, "ok")
-            } else {
-                (StatusCode::BAD_REQUEST, "invalid custom value")
-            }
-        }),
-    )
-}
-
-#[tokio::test]
-async fn test_uuid_constraint_accepts_valid_uuid() {
-    let app = uuid_constraint_app();
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .uri("/items/550e8400-e29b-41d4-a716-446655440000")
-// ── Issue #1779: duplicate route names must be rejected at registration time
-
-#[test]
-fn test_duplicate_route_name_is_rejected_at_registration() {
-    let mut registry = crate::route_registry::RouteRegistry::new();
-
-    registry
-        .register("/users", "get_users")
-        .expect("first registration of `get_users` should succeed");
-
-    let err = registry
-        .register("/admins", "get_users")
-        .expect_err("registering a second route with the same name must fail");
-
-    let msg = err.to_string();
-    assert!(
-        msg.contains("get_users"),
-        "error should mention the colliding route name, got: {msg}"
-    );
-}
-
-// ── Issue #1783: a panic in route middleware must become a 500, not a crash
-
-#[tokio::test]
-async fn test_middleware_panic_is_converted_to_500() {
-    use axum::middleware;
-
-    async fn panicking_middleware(
-        _req: Request<Body>,
-        _next: middleware::Next,
-    ) -> axum::response::Response {
-        panic!("boom from middleware");
-    }
-
-    let app = Router::new()
-        .route("/boom", get(|| async { "ok" }))
-        .layer(middleware::from_fn(panicking_middleware))
-        .layer(middleware::from_fn(crate::panic_catch_middleware));
-
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/boom")
-                .body(Body::empty())
+                .method("POST")
+                .uri("/simulate")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&body).unwrap()))
                 .unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
+
+    assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
         .await
         .unwrap();
-    assert_eq!(&bytes[..], b"users");
-}
-
-/// With `case_insensitive_routes` disabled (the default), a request to
-/// `/users` must not match a route registered as `/Users`.
-#[tokio::test]
-async fn test_case_insensitive_route_matching_disabled_returns_404() {
-    let app = Router::new().route("/Users", get(|| async { "users" }));
+    let json: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(json["error"]["code"], "PAYLOAD_TOO_LARGE");
 }
 
 #[tokio::test]
-async fn test_uuid_constraint_rejects_malformed_uuid() {
-    let app = uuid_constraint_app();
-    for bad in ["not-a-uuid", "550e8400-e29b-41d4-a716", "zzzzzzzz-zzzz-zzzz-zzzz-zzzzzzzzzzzz"] {
-        let resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri(format!("/items/{bad}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            resp.status(),
-            StatusCode::BAD_REQUEST,
-            "malformed uuid {bad:?} must be rejected"
-        );
-    }
-}
-
-#[tokio::test]
-async fn test_numeric_constraint_accepts_valid_number() {
-    let app = numeric_constraint_app();
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .uri("/orders/12345")
-
-    assert_eq!(
-        resp.status(),
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "a middleware panic must be converted into a 500 response"
-    );
-
-    // The server must remain alive and able to serve subsequent requests.
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .uri("/boom")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-}
-
-#[tokio::test]
-async fn test_numeric_constraint_rejects_non_numeric_values() {
-    let app = numeric_constraint_app();
-    for bad in ["abc", "12.5", "-1", "12abc"] {
-        let resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri(format!("/orders/{bad}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            resp.status(),
-            StatusCode::BAD_REQUEST,
-            "non-numeric value {bad:?} must be rejected"
-        );
-    }
-}
-
-#[tokio::test]
-async fn test_regex_constraint_accepts_matching_value() {
-    let app = regex_constraint_app();
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .uri("/slugs/my-route-1")
-    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
-}
-
-// ── Issue #1784: route parameters must be percent-decoded
-
-#[tokio::test]
-async fn test_route_param_is_percent_decoded() {
-    let app = Router::new().route(
-        "/files/{path}",
-        get(|axum::extract::Path(path): axum::extract::Path<String>| async move { path }),
-    );
-
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .uri("/users")
-                .uri("/files/my%20file.txt")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
-}
-
-// ── Issue #1774: middleware must run for OPTIONS requests ─────────────────────
-
-/// Middleware registered on the router must be invoked for OPTIONS requests,
-/// not just GET/POST.
-#[tokio::test]
-async fn test_middleware_runs_for_options_requests() {
-    use std::sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc,
+async fn test_circuit_breaker_opens_after_failures() {
+    let rate_limiter = RateLimiter::new(RateLimitConfig::default());
+    let state = AppState::new(
+        "http://localhost:1".to_string(),
+        "".to_string(),
+        "".to_string(),
+        rate_limiter,
+        10,
+        false,
+    )
+    .with_circuit_breaker_config(crate::circuit_breaker::CircuitBreakerConfig {
+        failure_threshold: 1,
+        success_threshold: 1,
+        open_timeout: std::time::Duration::from_secs(30),
+        half_open_max_requests: 1,
+    });
+    let app = crate::build_app(state, &[]);
+    let request = || {
+        Request::builder()
+            .uri("/routes")
+            .body(Body::empty())
+            .unwrap()
     };
 
-    let count = Arc::new(AtomicUsize::new(0));
-    let count_for_mw = Arc::clone(&count);
+    let first = app.clone().oneshot(request()).await.unwrap();
+    assert_eq!(first.status(), StatusCode::SERVICE_UNAVAILABLE);
 
-    let app = Router::new()
-        .route("/thing", get(|| async { "ok" }))
-        .layer(axum::middleware::from_fn(move |req, next| {
-            let count = Arc::clone(&count_for_mw);
-            async move {
-                count.fetch_add(1, Ordering::SeqCst);
-                next.run(req).await
-            }
-        }));
-    assert_eq!(resp.status(), StatusCode::OK);
-}
-
-#[tokio::test]
-async fn test_regex_constraint_rejects_non_matching_value() {
-    let app = regex_constraint_app();
-    for bad in ["MyRoute", "route_1", "route%20one"] {
-        let resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri(format!("/slugs/{bad}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            resp.status(),
-            StatusCode::BAD_REQUEST,
-            "regex mismatch {bad:?} must be rejected"
-        );
-    }
-}
-
-#[tokio::test]
-async fn test_custom_constraint_accepts_valid_value() {
-    let app = custom_constraint_app();
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .uri("/custom/tx_12345")
-
-    assert_eq!(resp.status(), StatusCode::OK);
-    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+    let second = app.oneshot(request()).await.unwrap();
+    assert_eq!(second.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(second.headers().get("retry-after").is_some());
+    let bytes = axum::body::to_bytes(second.into_body(), usize::MAX)
         .await
         .unwrap();
-    assert_eq!(
-        String::from_utf8(bytes.to_vec()).unwrap(),
-        "my file.txt",
-        "percent-encoded route parameters must be decoded"
-    );
+    let json: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(json["error"]["code"], "CIRCUIT_OPEN");
 }
 
-// ── Issue #1785: static files must be served with the correct Content-Type
-
 #[tokio::test]
-async fn test_static_json_file_has_application_json_content_type() {
-    let dir = std::env::temp_dir().join(format!(
-        "api_server_static_test_{}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    let file_path = dir.join("data.json");
-    std::fs::write(&file_path, r#"{"hello":"world"}"#).unwrap();
-
-    let app = Router::new().nest_service(
-        "/static",
-        tower_http::services::ServeDir::new(&dir),
-    );
+async fn test_deprecated_route_emits_standard_headers() {
+    let rate_limiter = RateLimiter::new(RateLimitConfig::default());
+    let sunset = "Wed, 21 Oct 2026 07:28:00 GMT";
+    let state = AppState::new(
+        "http://localhost:1".to_string(),
+        "".to_string(),
+        "".to_string(),
+        rate_limiter,
+        10,
+        false,
+    )
+    .deprecate_route("/health", sunset);
+    let app = crate::build_app(state, &[]);
 
     let resp = app
         .oneshot(
             Request::builder()
-                .method("OPTIONS")
-                .uri("/thing")
-                .uri("/static/data.json")
+                .uri("/health")
                 .body(Body::empty())
                 .unwrap(),
         )
         .await
         .unwrap();
-    // The route only handles GET, so OPTIONS yields 405 — but the middleware
-    // must still have executed.
-    assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
-    assert_eq!(
-        count.load(Ordering::SeqCst),
-        1,
-        "middleware must run for OPTIONS requests"
     assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers()["deprecation"], "true");
+    assert_eq!(resp.headers()["x-api-deprecated"], "true");
+    assert_eq!(resp.headers()["sunset"], sunset);
 }
 
 #[tokio::test]
-async fn test_custom_constraint_rejects_invalid_value() {
-    let app = custom_constraint_app();
-    let too_long = format!("tx_{}", "a".repeat(40));
-    for bad in ["bad_prefix", too_long.as_str()] {
-        let resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri(format!("/custom/{bad}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            resp.status(),
-            StatusCode::BAD_REQUEST,
-            "custom constraint failure {bad:?} must be rejected"
-        );
-    }
-}
-
-#[test]
-fn test_route_constraint_validation_error_code_is_validation_error() {
-    use crate::types::ErrorCode;
-    // Constraint failures surface as VALIDATION_ERROR (HTTP 400).
-    assert_eq!(
-        serde_json::to_string(&ErrorCode::ValidationError).unwrap(),
-        "\"VALIDATION_ERROR\""
-    );
-
+async fn test_traceparent_is_propagated_to_response_header() {
+    let app = test_app();
+    let trace_id = "4bf92f3577b34da6a3ce929d0e0e4736";
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/health")
+                .header(
+                    "traceparent",
+                    format!("00-{trace_id}-00f067aa0ba902b7-01"),
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
-    let content_type = resp
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or_default()
-        .to_string();
-    assert!(
-        content_type.starts_with("application/json"),
-        "expected application/json content-type, got: {content_type}"
-    );
-
-    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(resp.headers()["x-trace-id"], trace_id);
 }

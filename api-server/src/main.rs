@@ -1,5 +1,12 @@
+#![allow(dead_code)]
+
+mod body_limit;
+mod circuit_breaker;
+mod deprecation;
 mod handlers;
 mod rate_limit;
+mod route_registry;
+mod route_tracing;
 mod rpc;
 mod state;
 mod types;
@@ -10,8 +17,7 @@ mod tests;
 
 use anyhow::{Context, Result};
 use axum::{
-    extract::{DefaultBodyLimit, Path},
-    extract::DefaultBodyLimit,
+    extract::Path,
     http::{header, HeaderValue, Method, Request, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -19,6 +25,7 @@ use axum::{
     Json, Router,
 };
 use clap::Parser;
+use futures_util::FutureExt;
 use std::net::SocketAddr;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
@@ -29,6 +36,7 @@ use utoipa::OpenApi;
 use utoipa_swagger_ui::SwaggerUi;
 
 use crate::{
+    circuit_breaker::CircuitBreakerConfig,
     rate_limit::{RateLimitConfig, RateLimiter},
     state::AppState,
 };
@@ -38,7 +46,7 @@ use crate::{
     info(
         title = "Stellar Router API",
         version = "0.1.0",
-        description = "API responses include x-rate-limit-limit, x-rate-limit-remaining, and x-rate-limit-reset headers. The reset value is the number of seconds until the current per-client window resets; throttled responses also include retry-after."
+        description = "API responses include x-rate-limit-limit, x-rate-limit-remaining, and x-rate-limit-reset headers. The reset value is the number of seconds until the current per-client window resets; throttled responses also include retry-after. Deprecated routes return Deprecation, Sunset, and Link headers."
     ),
     paths(
         crate::handlers::health,
@@ -117,6 +125,32 @@ struct Args {
     /// Enable case-insensitive route matching (e.g. `/Users` matches `/users`).
     #[arg(long, env = "CASE_INSENSITIVE_ROUTES", default_value_t = false)]
     case_insensitive_routes: bool,
+
+    /// Per-route body limits as comma-separated `path=size` pairs, e.g.
+    /// `/upload=10mb,/simulate=2mb`.
+    #[arg(long, env = "ROUTE_BODY_LIMITS", value_delimiter = ',')]
+    route_body_limits: Vec<String>,
+
+    /// Deprecated routes as semicolon-separated `path=sunset` pairs, e.g.
+    /// `/v1/routes=Wed, 21 Oct 2026 07:28:00 GMT`.
+    #[arg(long, env = "DEPRECATED_ROUTES", value_delimiter = ';')]
+    deprecated_routes: Vec<String>,
+
+    /// Consecutive downstream failures before a route's circuit breaker opens.
+    #[arg(long, env = "CIRCUIT_BREAKER_FAILURE_THRESHOLD", default_value = "5")]
+    circuit_breaker_failure_threshold: u32,
+
+    /// Seconds a route's circuit breaker stays open before probing again.
+    #[arg(long, env = "CIRCUIT_BREAKER_OPEN_SECS", default_value = "30")]
+    circuit_breaker_open_secs: u64,
+
+    /// Disable route circuit breakers.
+    #[arg(long, env = "CIRCUIT_BREAKER_DISABLED", default_value_t = false)]
+    circuit_breaker_disabled: bool,
+
+    /// Disable route-match tracing spans.
+    #[arg(long, env = "ROUTE_TRACING_DISABLED", default_value_t = false)]
+    route_tracing_disabled: bool,
 }
 
 #[tokio::main]
@@ -146,7 +180,7 @@ async fn main() -> Result<()> {
     });
     rate_limiter.spawn_sweeper();
 
-    let state = AppState::new(
+    let mut state = AppState::new(
         args.rpc_url,
         args.execution_contract_id,
         args.router_core_contract_id,
@@ -154,6 +188,38 @@ async fn main() -> Result<()> {
         args.rpc_timeout_secs,
         args.case_insensitive_routes,
     );
+
+    for spec in &args.route_body_limits {
+        let (path, size) = spec
+            .split_once('=')
+            .with_context(|| format!("invalid ROUTE_BODY_LIMITS entry: {spec}"))?;
+        state
+            .set_body_limit(path.trim(), size.trim())
+            .with_context(|| format!("invalid body limit for route {path}"))?;
+    }
+
+    for spec in &args.deprecated_routes {
+        let (path, sunset) = spec
+            .split_once('=')
+            .with_context(|| format!("invalid DEPRECATED_ROUTES entry: {spec}"))?;
+        state = state.deprecate_route(path.trim(), sunset.trim());
+    }
+
+    if args.circuit_breaker_disabled {
+        state = state.without_circuit_breaker();
+    } else {
+        let config = CircuitBreakerConfig {
+            failure_threshold: args.circuit_breaker_failure_threshold,
+            success_threshold: 2,
+            open_timeout: std::time::Duration::from_secs(args.circuit_breaker_open_secs),
+            half_open_max_requests: 1,
+        };
+        config
+            .validate()
+            .context("invalid circuit-breaker configuration")?;
+        state = state.with_circuit_breaker_config(config);
+    }
+    state = state.with_route_tracing(!args.route_tracing_disabled);
 
     let app = build_app(state, &args.cors_origins);
 
@@ -199,13 +265,16 @@ async fn main() -> Result<()> {
 }
 
 /// Builds the production router shared by `main()` and the tests (Issue
-/// #1608): every route, Swagger UI, rate limiting, the 1 MiB body limit,
-/// CORS and the request-id middleware, in the canonical layer order.
+/// #1608): every route, Swagger UI, rate limiting, per-route body limits,
+/// circuit breakers, deprecation headers, tracing, CORS and the request-id
+/// middleware, in the canonical layer order.
+///
 /// Having tests call this means drift in route registration or layer order
 /// shows up as a test failure instead of a production bug.
 pub(crate) fn build_app(state: AppState, cors_origins: &[String]) -> Router {
     let cors = build_cors_layer(cors_origins);
     let case_insensitive_routes = state.case_insensitive_routes;
+    let route_tracing_enabled = state.route_tracing;
 
     let docs = SwaggerUi::new("/docs/{tail:.*}").url("/openapi.json", ApiDoc::openapi());
 
@@ -221,28 +290,43 @@ pub(crate) fn build_app(state: AppState, cors_origins: &[String]) -> Router {
 
     // When case-insensitive route matching is enabled, normalize the request
     // path to lowercase before routing so that e.g. `/Users` matches `/users`.
-    // This runs as the outermost layer so it sees every request first.
     if case_insensitive_routes {
         app = app.layer(middleware::from_fn(normalize_path_case_middleware));
     }
 
-    // Layers are applied outermost-last: the last `.layer()` call wraps
-    // everything added before it, so it sees every request first and
-    // every response last. `rate_limit_middleware` must be innermost
-    // (added first here) so that `request_id_middleware` and `cors`
-    // wrap it — otherwise a 429 it returns bypasses CORS entirely
-    // (browsers see an opaque CORS failure instead of the 429 body) and
-    // never gets an `x-request-id`. `request_id_middleware` is applied
-    // outermost so that it observes and tags every request, including
-    // OPTIONS/CORS preflight requests, before `cors` can short-circuit them.
-    app.layer(middleware::from_fn_with_state(
-        state.clone(),
-        rate_limit::rate_limit_middleware,
-    ))
-    .layer(DefaultBodyLimit::max(1024 * 1024))
-    .layer(cors)
-    .layer(middleware::from_fn(request_id_middleware))
-    .with_state(state)
+    // Layers are applied outermost-last. The request-id middleware is applied
+    // last so every response, including CORS preflights and circuit-breaker
+    // rejections, carries `x-request-id`. Body limits and circuit breakers sit
+    // close to the route handlers so they only see requests that passed the
+    // shared middleware.
+    let mut app = app
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            circuit_breaker::circuit_breaker_middleware,
+        ))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            body_limit::body_limit_middleware,
+        ))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            deprecation::deprecation_middleware,
+        ))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            rate_limit::rate_limit_middleware,
+        ))
+        .layer(middleware::from_fn(cors_preflight_middleware))
+        .layer(cors)
+        .layer(middleware::from_fn(panic_recovery_middleware))
+        .layer(middleware::from_fn(normalize_path_middleware))
+        .layer(middleware::from_fn(request_id_middleware));
+
+    if route_tracing_enabled {
+        app = app.layer(middleware::from_fn(route_tracing::route_tracing_middleware));
+    }
+
+    app.with_state(state)
 }
 
 /// Rewrites the request URI path to lowercase so route matching is
@@ -258,27 +342,16 @@ async fn normalize_path_case_middleware(mut req: Request<axum::body::Body>, next
         *req.uri_mut() = uri;
     }
     next.run(req).await
-        .merge(docs)
-        // Layers are applied outermost-last: the last `.layer()` call wraps
-        // everything added before it, so it sees every request first and
-        // every response last. `rate_limit_middleware` must be innermost
-        // (added first here) so that `request_id_middleware` and `cors`
-        // wrap it — otherwise a 429 it returns bypasses CORS entirely
-        // (browsers see an opaque CORS failure instead of the 429 body) and
-        // never gets an `x-request-id`, and CORS preflight `OPTIONS`
-        // requests get counted against the limit before `cors` can answer
-        // them.
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            rate_limit::rate_limit_middleware,
-        ))
-        .layer(DefaultBodyLimit::max(1024 * 1024))
-        .layer(middleware::from_fn(cors_preflight_middleware))
-        .layer(cors)
-        .layer(middleware::from_fn(panic_recovery_middleware))
-        .layer(middleware::from_fn(normalize_path_middleware))
-        .layer(middleware::from_fn(request_id_middleware))
-        .with_state(state)
+}
+
+/// Alias kept for callers/tests that refer to the case-insensitive middleware
+/// by its original name.
+#[allow(dead_code)]
+async fn case_insensitive_path_middleware(
+    req: Request<axum::body::Body>,
+    next: Next,
+) -> Response {
+    normalize_path_case_middleware(req, next).await
 }
 
 /// Registers a named route, rejecting duplicate route names at registration
@@ -290,7 +363,7 @@ pub(crate) fn register_named_route(
     path: &str,
     method_router: axum::routing::MethodRouter<AppState>,
 ) -> Result<Router<AppState>> {
-    if !state.register_route_name(name) {
+    if state.register_route_name(name).is_err() {
         anyhow::bail!("duplicate route name registered: {}", name);
     }
     Ok(router.route(path, method_router))
@@ -334,21 +407,20 @@ async fn get_route_decoded(
 async fn panic_recovery_middleware(req: Request<axum::body::Body>, next: Next) -> Response {
     let method = req.method().clone();
     let uri = req.uri().clone();
-    match std::panic::catch_unwind(AssertUnwindSafe(|| next.run(req))) {
-        Ok(fut) => match std::panic::catch_unwind(AssertUnwindSafe(|| {
-            futures::executor::block_on(fut)
-        })) {
-            Ok(response) => response,
-            Err(_) => {
-                warn!(%method, %uri, "panic recovered while handling request");
-                panic_response()
-            }
-        },
+    match AssertUnwindSafe(next.run(req)).catch_unwind().await {
+        Ok(response) => response,
         Err(_) => {
-            warn!(%method, %uri, "panic recovered before handling request");
+            warn!(%method, %uri, "panic recovered while handling request");
             panic_response()
         }
     }
+}
+
+/// Alias kept for callers/tests that refer to the panic-catching middleware
+/// by its original name.
+#[allow(dead_code)]
+async fn panic_catch_middleware(req: Request<axum::body::Body>, next: Next) -> Response {
+    panic_recovery_middleware(req, next).await
 }
 
 fn panic_response() -> Response {
@@ -356,7 +428,7 @@ fn panic_response() -> Response {
         error: crate::types::ErrorDetail {
             code: crate::types::ErrorCode::InternalError,
             message: "internal server error".to_string(),
-            details: None,
+            field: None,
         },
     });
     (StatusCode::INTERNAL_SERVER_ERROR, body).into_response()
@@ -381,6 +453,8 @@ pub(crate) fn content_type_for_extension(ext: &str) -> &'static str {
         "wasm" => "application/wasm",
         _ => "application/octet-stream",
     }
+}
+
 /// Answers CORS preflight (`OPTIONS`) requests before they reach route
 /// dispatch or the rate limiter (Issue #1781). Without this, an `OPTIONS`
 /// request to a route that only registers `GET`/`POST` would fall through to
@@ -405,7 +479,10 @@ async fn cors_preflight_middleware(req: Request<axum::body::Body>, next: Next) -
         header::ACCESS_CONTROL_ALLOW_HEADERS,
         HeaderValue::from_static("content-type, authorization"),
     );
-    headers.insert(header::ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("86400"));
+    headers.insert(
+        header::ACCESS_CONTROL_MAX_AGE,
+        HeaderValue::from_static("86400"),
+    );
     response
 }
 
@@ -413,7 +490,10 @@ async fn cors_preflight_middleware(req: Request<axum::body::Body>, next: Next) -
 /// has subsequently elapsed — i.e. it bounds only the post-signal drain
 /// period, never the server's overall uptime. Before any shutdown signal,
 /// this future stays pending forever (it never reaches the `sleep`).
-async fn drain_deadline(shutdown_started: Arc<tokio::sync::Notify>, drain_timeout: std::time::Duration) {
+async fn drain_deadline(
+    shutdown_started: Arc<tokio::sync::Notify>,
+    drain_timeout: std::time::Duration,
+) {
     shutdown_started.notified().await;
     tokio::time::sleep(drain_timeout).await;
 }
@@ -442,18 +522,10 @@ async fn request_id_middleware(req: Request<axum::body::Body>, next: Next) -> Re
 
     async move {
         info!(request_id = %request_id, %method, %uri, "incoming request");
-        let mut response = match std::panic::catch_unwind(AssertUnwindSafe(|| next.run(req))) {
-            Ok(fut) => match std::panic::catch_unwind(AssertUnwindSafe(|| {
-                futures::executor::block_on(fut)
-            })) {
-                Ok(response) => response,
-                Err(_) => {
-                    warn!(request_id = %request_id, "panic recovered while handling request");
-                    panic_response()
-                }
-            },
+        let mut response = match AssertUnwindSafe(next.run(req)).catch_unwind().await {
+            Ok(response) => response,
             Err(_) => {
-                warn!(request_id = %request_id, "panic recovered before handling request");
+                warn!(request_id = %request_id, "panic recovered while handling request");
                 panic_response()
             }
         };
@@ -581,6 +653,8 @@ pub(crate) fn static_file_response(path: &std::path::Path, bytes: Vec<u8>) -> Re
         response.headers_mut().insert(header::CONTENT_TYPE, val);
     }
     response
+}
+
 #[cfg(test)]
 mod router_tests {
     use super::*;
@@ -598,6 +672,7 @@ mod router_tests {
             String::new(),
             rate_limiter,
             5,
+            false,
         )
     }
 

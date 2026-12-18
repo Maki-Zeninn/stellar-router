@@ -1,7 +1,6 @@
 use axum::{
     extract::{Path, State},
-    http::{header, HeaderValue, StatusCode},
-    http::{HeaderMap, HeaderValue, Method, StatusCode},
+    http::{header, HeaderMap, HeaderValue, Method, StatusCode},
     response::IntoResponse,
     Json,
 };
@@ -337,6 +336,7 @@ fn hex_value(byte: u8) -> Option<u8> {
 
 /// Maps a file extension (without the leading dot, case-insensitive) to a
 /// MIME type suitable for the `Content-Type` response header.
+#[allow(dead_code)]
 pub fn mime_type_for_extension(ext: &str) -> &'static str {
     match ext.to_ascii_lowercase().as_str() {
         "json" => "application/json",
@@ -363,6 +363,7 @@ pub fn mime_type_for_extension(ext: &str) -> &'static str {
 
 /// Serves a static file's contents with a `Content-Type` header derived from
 /// the file extension (e.g. `.json` -> `application/json`).
+#[allow(dead_code)]
 pub fn static_file_response(path: &str, contents: Vec<u8>) -> impl IntoResponse {
     let ext = std::path::Path::new(path)
         .extension()
@@ -378,6 +379,7 @@ pub fn static_file_response(path: &str, contents: Vec<u8>) -> impl IntoResponse 
 
 /// Converts a caught panic payload into a 500 `ErrorResponse` so middleware
 /// panics surface as a JSON error instead of crashing the server.
+#[allow(dead_code)]
 pub fn panic_response(payload: &(dyn std::any::Any + Send)) -> (StatusCode, Json<ErrorResponse>) {
     let detail = if let Some(msg) = payload.downcast_ref::<&str>() {
         (*msg).to_string()
@@ -434,6 +436,7 @@ fn normalize_route_name(name: &str) -> String {
 ///
 /// Returns the appropriate CORS headers so browsers can complete preflight
 /// checks without the request falling through to an unhandled route.
+#[allow(dead_code)]
 pub async fn cors_preflight() -> impl IntoResponse {
     let mut headers = HeaderMap::new();
     headers.insert(
@@ -456,6 +459,7 @@ pub async fn cors_preflight() -> impl IntoResponse {
 }
 
 /// Returns whether the given HTTP method is a CORS preflight request.
+#[allow(dead_code)]
 pub fn is_preflight(method: &Method) -> bool {
     method == Method::OPTIONS
 }
@@ -463,8 +467,10 @@ pub fn is_preflight(method: &Method) -> bool {
 #[cfg(test)]
 mod route_name_tests {
     use super::{
-        mime_type_for_extension, percent_decode, validate_route_name,
+        is_preflight, mime_type_for_extension, normalize_route_name, percent_decode,
+        validate_route_name,
     };
+    use axum::http::Method;
 
     #[test]
     fn percent_decodes_route_parameter() {
@@ -490,8 +496,6 @@ mod route_name_tests {
         assert_eq!(mime_type_for_extension("png"), "image/png");
         assert_eq!(mime_type_for_extension("unknown"), "application/octet-stream");
     }
-    use super::{is_preflight, normalize_route_name, validate_route_name};
-    use axum::http::Method;
 
     #[test]
     fn rejects_empty_route_name() {
