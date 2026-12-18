@@ -1674,3 +1674,69 @@ fn test_route_constraint_validation_error_code_is_validation_error() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ── Issue #1731: nested route-group prefixes must concatenate ────────────────
+
+#[test]
+fn test_join_route_prefix_concatenates_nested_prefixes() {
+    use crate::join_route_prefix;
+
+    assert_eq!(
+        join_route_prefix(&join_route_prefix("/api", "/v1"), "/users"),
+        "/api/v1/users"
+    );
+    // Missing, trailing and doubled slashes do not change the result.
+    assert_eq!(join_route_prefix("api/", "v1/"), "/api/v1");
+    assert_eq!(join_route_prefix("/api//", "//users"), "/api/users");
+    assert_eq!(join_route_prefix("", ""), "/");
+    assert_eq!(join_route_prefix("/", "/users"), "/users");
+}
+
+#[tokio::test]
+async fn test_nested_route_groups_register_route_at_combined_prefix() {
+    use crate::nest_route_group;
+
+    let v1: Router = Router::new().route("/users", get(|| async { "users" }));
+    let api = nest_route_group(Router::new(), "/v1/", v1);
+    let app = nest_route_group(Router::new(), "/api", api);
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/users")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(&bytes[..], b"users");
+
+    // The route is not reachable under only one of the prefixes.
+    for wrong in ["/users", "/v1/users", "/api/users"] {
+        let resp = app
+            .clone()
+            .oneshot(Request::builder().uri(wrong).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{wrong} must not match");
+    }
+}
+
+#[tokio::test]
+async fn test_route_group_with_root_prefix_is_merged() {
+    use crate::nest_route_group;
+
+    let group: Router = Router::new().route("/users", get(|| async { "users" }));
+    let app = nest_route_group(Router::new(), "/", group);
+
+    let resp = app
+        .oneshot(Request::builder().uri("/users").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+}

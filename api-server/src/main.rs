@@ -296,6 +296,37 @@ pub(crate) fn register_named_route(
     Ok(router.route(path, method_router))
 }
 
+/// Joins a route-group prefix and a child path into one path with exactly
+/// one `/` between segments (Issue #1731), so nested groups concatenate:
+/// `join_route_prefix(&join_route_prefix("/api", "/v1"), "/users")` is
+/// `/api/v1/users`. Missing, doubled or trailing slashes on either side are
+/// ignored; an empty result is `/`.
+pub(crate) fn join_route_prefix(prefix: &str, path: &str) -> String {
+    let segments: Vec<&str> = prefix
+        .split('/')
+        .chain(path.split('/'))
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    format!("/{}", segments.join("/"))
+}
+
+/// Mounts `group` under `prefix` on `router` (Issue #1731). The prefix is
+/// normalized with [`join_route_prefix`] first, so `"v1"`, `"/v1"` and
+/// `"/v1/"` all nest at `/v1`, and a group nested inside another group ends
+/// up at the concatenation of both prefixes. An empty or `/` prefix merges
+/// the group instead, since axum does not allow nesting at the root.
+pub(crate) fn nest_route_group<S>(router: Router<S>, prefix: &str, group: Router<S>) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    let prefix = join_route_prefix(prefix, "");
+    if prefix == "/" {
+        router.merge(group)
+    } else {
+        router.nest(&prefix, group)
+    }
+}
+
 /// Percent-decodes a route parameter, leaving undecodable sequences intact
 /// (Issue #1784).
 pub(crate) fn percent_decode_param(raw: &str) -> String {
