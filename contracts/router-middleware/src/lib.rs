@@ -1379,46 +1379,22 @@ impl RouterMiddleware {
         }
     }
 
-    // ── Issue #1328: get_-prefixed aliases for view functions ─────────────────
+    // ── Issue #1328: get_-prefixed view functions ─────────────────────────────
     //
-    // Most read-only functions in this module already use the `get_` prefix
-    // (get_call_log, get_call_log_filtered, get_call_log_length, etc.). The
-    // following five public view functions were inconsistent — they are exposed
-    // under their original names for backward compatibility and also under a
-    // `get_`-prefixed name so callers can use the consistent naming convention.
-
-    /// Returns whether the middleware is currently globally enabled.
-    /// Alias for `is_global_enabled` using the standard `get_` prefix convention.
-    pub fn get_global_enabled(env: Env) -> bool {
-        Self::is_global_enabled(env)
-    }
-
-    /// Get total calls processed.
-    /// Alias for `total_calls` using the standard `get_` prefix convention.
-    pub fn get_total_calls(env: Env) -> u64 {
-        Self::total_calls(env)
-    }
-
-    /// Returns the RouteConfig for a specific route.
-    /// Alias for `route_config` using the standard `get_` prefix convention.
-    pub fn get_route_config(env: Env, route: String) -> Option<RouteConfig> {
-        Self::route_config(env, route)
-    }
-
-    /// Get the current circuit breaker state for a route.
-    /// Alias for `circuit_breaker_state` using the standard `get_` prefix convention.
-    pub fn get_circuit_breaker_state(env: Env, route: String) -> Option<CircuitBreakerState> {
-        Self::circuit_breaker_state(env, route)
-    }
+    // The view functions were renamed in place to the `get_` prefix
+    // (`get_global_enabled`, `get_total_calls`, `get_route_config`,
+    // `get_circuit_breaker_state`, `get_rate_limit_state`); the old names are
+    // not part of the contract interface. `get_rate_limit_state_for_caller` is
+    // kept as an alias of `get_rate_limit_state`.
 
     /// Get rate limit state for a caller on a specific route.
-    /// Alias for `rate_limit_state` using the standard `get_` prefix convention.
+    /// Alias of `get_rate_limit_state`.
     pub fn get_rate_limit_state_for_caller(
         env: Env,
         route: String,
         caller: Address,
     ) -> Option<RateLimitState> {
-        Self::rate_limit_state(env, route, caller)
+        Self::get_rate_limit_state(env, route, caller)
     }
 
     /// Issue #1781: handle a CORS preflight (`OPTIONS`) request.
@@ -1787,7 +1763,7 @@ mod tests {
         // increment the total call counter.
         assert_eq!(client.get_total_calls(), 0);
         assert_eq!(client.get_call_log_length(&route), 0);
-        assert!(client.circuit_breaker_state(&route).is_none());
+        assert!(client.get_circuit_breaker_state(&route).is_none());
     }
 
     #[test]
@@ -3928,7 +3904,7 @@ mod tests {
         client.pre_call(&caller, &route);
         client.pre_call(&caller, &route);
 
-        let state = client.rate_limit_state(&route, &caller).unwrap();
+        let state = client.get_rate_limit_state(&route, &caller).unwrap();
         assert_eq!(
             state.total_violations, 2,
             "2 over-limit calls must be recorded under Throttle"
@@ -3952,7 +3928,7 @@ mod tests {
         client.pre_call(&caller, &route);
         client.pre_call(&caller, &route);
 
-        let state = client.rate_limit_state(&route, &caller).unwrap();
+        let state = client.get_rate_limit_state(&route, &caller).unwrap();
         assert_eq!(
             state.total_violations, 2,
             "2 over-limit calls must be recorded under LogOnly"
@@ -3978,7 +3954,7 @@ mod tests {
         // First pre_call on the route prunes (nothing to evict) and records
         // LastRateLimitPrune = t0.
         client.pre_call(&caller_a, &route);
-        assert!(client.rate_limit_state(&route, &caller_a).is_some());
+        assert!(client.get_rate_limit_state(&route, &caller_a).is_some());
 
         // Past both 4 * 60s (stale threshold) and the 3600s prune interval.
         env.ledger()
@@ -3986,10 +3962,10 @@ mod tests {
         client.pre_call(&caller_b, &route);
 
         assert!(
-            client.rate_limit_state(&route, &caller_a).is_none(),
+            client.get_rate_limit_state(&route, &caller_a).is_none(),
             "idle caller entry must be evicted once the prune interval has passed"
         );
-        assert!(client.rate_limit_state(&route, &caller_b).is_some());
+        assert!(client.get_rate_limit_state(&route, &caller_b).is_some());
     }
 
     #[test]
@@ -4009,7 +3985,7 @@ mod tests {
         client.pre_call(&caller_b, &route);
 
         assert!(
-            client.rate_limit_state(&route, &caller_a).is_some(),
+            client.get_rate_limit_state(&route, &caller_a).is_some(),
             "pruning must be throttled to once per RATE_LIMIT_PRUNE_INTERVAL"
         );
     }
@@ -4034,7 +4010,7 @@ mod tests {
         client.pre_call(&caller_b, &route);
 
         assert!(
-            client.rate_limit_state(&route, &caller_a).is_some(),
+            client.get_rate_limit_state(&route, &caller_a).is_some(),
             "caller with a longer override window must not be evicted early"
         );
 
@@ -4044,7 +4020,7 @@ mod tests {
         client.pre_call(&caller_b, &route);
 
         assert!(
-            client.rate_limit_state(&route, &caller_a).is_none(),
+            client.get_rate_limit_state(&route, &caller_a).is_none(),
             "caller must be evicted once their own override window is stale"
         );
     }
@@ -4059,7 +4035,7 @@ mod tests {
         let result = client.try_set_global_enabled(&attacker, &false);
         assert_eq!(result, Err(Ok(MiddlewareError::Unauthorized)));
         assert!(
-            client.is_global_enabled(),
+            client.get_global_enabled(),
             "global enabled flag must be unchanged after unauthorized call"
         );
     }
@@ -4094,13 +4070,13 @@ mod tests {
 
         client.post_call(&caller, &route, &false);
         client.post_call(&caller, &route, &false);
-        assert!(client.circuit_breaker_state(&route).unwrap().is_open);
+        assert!(client.get_circuit_breaker_state(&route).unwrap().is_open);
 
         env.ledger().with_mut(|l| l.timestamp += 101);
 
         // Moves the circuit to half-open.
         assert!(client.try_pre_call(&caller, &route).is_ok());
-        let half_open = client.circuit_breaker_state(&route).unwrap();
+        let half_open = client.get_circuit_breaker_state(&route).unwrap();
         assert!(half_open.is_half_open);
         assert!(!half_open.is_open);
 
@@ -4128,7 +4104,7 @@ mod tests {
         );
 
         let now = env.ledger().timestamp();
-        let state = client.circuit_breaker_state(&route).unwrap();
+        let state = client.get_circuit_breaker_state(&route).unwrap();
         assert!(state.is_open, "circuit must re-open after failed probe");
         assert!(!state.is_half_open, "circuit must leave half-open");
         assert_eq!(state.failure_count, 1);
@@ -4234,7 +4210,7 @@ mod tests {
             "an unpaired post_call must not append to the call log"
         );
         assert!(
-            client.circuit_breaker_state(&route).is_none(),
+            client.get_circuit_breaker_state(&route).is_none(),
             "an unpaired post_call must not create or open circuit breaker state"
         );
 
@@ -4243,7 +4219,7 @@ mod tests {
         let real_caller = Address::generate(&env);
         client.pre_call(&real_caller, &route);
         client.post_call(&real_caller, &route, &false);
-        let state = client.circuit_breaker_state(&route).unwrap();
+        let state = client.get_circuit_breaker_state(&route).unwrap();
         assert!(state.is_open, "a paired post_call must still open the circuit as before");
     /// Issue #1632: configuring a route at MAX_LOG_RETENTION and filling its
     /// call log completely must not come anywhere near the network's 64 KiB
