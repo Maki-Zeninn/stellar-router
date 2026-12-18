@@ -107,6 +107,10 @@ struct Args {
     /// Sliding window for rate limiting in seconds.
     #[arg(long, env = "RATE_LIMIT_WINDOW_SECS", default_value = "60")]
     rate_limit_window_secs: u64,
+    /// Per-route caps within the same window, comma-separated
+    /// `<route>=<max_requests>` pairs, e.g. `/simulate=10` (Issue #1725).
+    #[arg(long, env = "ROUTE_RATE_LIMITS", value_delimiter = ',')]
+    route_rate_limits: Vec<String>,
     /// Seconds to wait for in-flight requests to complete on shutdown (default: 30)
     #[arg(long, env = "SHUTDOWN_TIMEOUT_SECS", default_value = "30")]
     shutdown_timeout_secs: u64,
@@ -141,10 +145,16 @@ async fn main() -> Result<()> {
     )
     .context("invalid rate-limit configuration")?;
 
-    let rate_limiter = RateLimiter::new(RateLimitConfig {
+    let mut rate_limiter = RateLimiter::new(RateLimitConfig {
         max_requests: args.rate_limit_max_requests,
         window: std::time::Duration::from_secs(args.rate_limit_window_secs),
     });
+    for entry in &args.route_rate_limits {
+        let (route, max_requests) = crate::rate_limit::parse_route_rate_limit(entry)
+            .context("invalid ROUTE_RATE_LIMITS entry")?;
+        info!("Route rate limit: {} = {} per window", route, max_requests);
+        rate_limiter = rate_limiter.with_route_limit(route, max_requests);
+    }
     rate_limiter.spawn_sweeper();
 
     let state = AppState::new(
