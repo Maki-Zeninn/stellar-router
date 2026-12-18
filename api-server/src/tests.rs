@@ -590,15 +590,12 @@ fn make_event(tx_id: &str, status: TransactionStatus) -> TransactionStatusEvent 
 
 // ── Inactivity timeout ────────────────────────────────────────────────────────
 
-/// Verify that the 5-minute inactivity timeout constant is defined and is
-/// exactly 300 seconds. The WebSocket handler should use this value when
-/// deciding to close idle connections.
+/// Verify that the WebSocket idle timeout constant is exactly 60 seconds.
+/// The WebSocket handler uses this value when deciding to close idle
+/// connections.
 #[test]
-fn test_websocket_inactivity_timeout_is_300_seconds() {
-    // The timeout is enforced in the websocket handler via tokio::time::timeout.
-    // We verify the documented contract: 5 minutes = 300 seconds.
-    const EXPECTED_TIMEOUT_SECS: u64 = 300;
-    assert_eq!(EXPECTED_TIMEOUT_SECS, 5 * 60);
+fn websocket_idle_timeout_is_60_seconds() {
+    assert_eq!(crate::websocket::IDLE_TIMEOUT.as_secs(), 60);
 }
 
 // ── Subscribe / unsubscribe tracking (reconnection model) ─────────────────────
@@ -837,6 +834,34 @@ async fn test_independent_tx_id_streams_do_not_interfere() {
 }
 
 // ── Connection limit ──────────────────────────────────────────────────────────
+
+/// `try_acquire_ws_connection` must accept exactly `MAX_WS_CONNECTIONS`
+/// connections and reject the next one.
+#[test]
+fn try_acquire_ws_connection_respects_max_connections() {
+    let state = ws_app_state();
+    for _ in 0..crate::state::MAX_WS_CONNECTIONS {
+        assert!(state.try_acquire_ws_connection());
+    }
+    assert!(
+        !state.try_acquire_ws_connection(),
+        "should be rejected once at the limit"
+    );
+}
+
+/// Releasing a connection slot must make it available for a new connection.
+#[test]
+fn release_ws_connection_frees_a_slot() {
+    let state = ws_app_state();
+    for _ in 0..crate::state::MAX_WS_CONNECTIONS {
+        assert!(state.try_acquire_ws_connection());
+    }
+    state.release_ws_connection();
+    assert!(
+        state.try_acquire_ws_connection(),
+        "a released slot should be reusable"
+    );
+}
 
 /// The broadcast channel is created with capacity 1000. Verify that the
 /// configured capacity is sufficient for typical connection loads.
