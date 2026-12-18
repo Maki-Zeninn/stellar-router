@@ -1,3 +1,5 @@
+use crate::error_pages::CustomErrorPages;
+use crate::ip_filter::IpFilter;
 use crate::rate_limit::RateLimiter;
 use dashmap::DashMap;
 use std::sync::{
@@ -25,6 +27,10 @@ pub struct AppState {
     /// Defaults to false to preserve case-sensitive matching.
     pub case_insensitive_routes: bool,
     pub registered_route_names: Arc<DashMap<String, ()>>,
+    /// IP allow/deny configuration applied by the IP filter middleware.
+    pub ip_filter: IpFilter,
+    /// Custom response bodies keyed by HTTP status code.
+    pub custom_error_pages: Arc<CustomErrorPages>,
 }
 
 impl AppState {
@@ -69,6 +75,8 @@ impl AppState {
             ws_connection_count: Arc::new(AtomicUsize::new(0)),
             case_insensitive_routes,
             registered_route_names: Arc::new(DashMap::new()),
+            ip_filter: IpFilter::allow_all(),
+            custom_error_pages: Arc::new(CustomErrorPages::new()),
         }
     }
 
@@ -88,6 +96,18 @@ impl AppState {
     /// Builder-style setter for enabling case-insensitive route matching.
     pub fn with_case_insensitive_routes(mut self, enabled: bool) -> Self {
         self.case_insensitive_routes = enabled;
+        self
+    }
+
+    /// Builder-style setter for the IP filter configuration.
+    pub fn with_ip_filter(mut self, ip_filter: IpFilter) -> Self {
+        self.ip_filter = ip_filter;
+        self
+    }
+
+    /// Builder-style setter for the custom error pages registry.
+    pub fn with_custom_error_pages(mut self, custom_error_pages: Arc<CustomErrorPages>) -> Self {
+        self.custom_error_pages = custom_error_pages;
         self
     }
 

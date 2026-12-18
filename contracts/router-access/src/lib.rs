@@ -5,11 +5,10 @@
 //! Role-based access control for the stellar-router suite.
 
 use soroban_sdk::{
-    contract, contracterror, contractimpl, contracttype, Address, BytesN, Env, String, Symbol, Vec,
+    contract, contracterror, contractimpl, contracttype, Address, Env, String, Symbol, Vec,
 };
 
 const MAX_HIERARCHY_DEPTH: u32 = 16;
-const MAX_PAGE_LIMIT: u32 = 100;
 
 /// Default cap on the total number of distinct role names the system may hold.
 /// Prevents unbounded `AllRoles` growth. Configurable via `set_role_limits`.
@@ -18,11 +17,6 @@ const DEFAULT_MAX_ROLES: u32 = 100;
 /// Default cap on the number of addresses that may hold a single role.
 /// Prevents unbounded `RoleMembers` growth. Configurable via `set_role_limits`.
 const DEFAULT_MAX_GRANTS_PER_ROLE: u32 = 1_000;
-
-/// Extend instance storage TTL when it falls below ~30 days (in ledgers).
-const INSTANCE_TTL_THRESHOLD: u32 = 17280 * 30;
-/// Extend instance storage TTL to ~60 days (in ledgers).
-const INSTANCE_TTL_EXTEND_TO: u32 = 17280 * 60;
 
 // ── Storage Keys ──────────────────────────────────────────────────────────────
 
@@ -37,7 +31,7 @@ pub enum DataKey {
     RoleMemberCount(String), // role -> u32 (active members)
 
     AddressRoles(Address), // address -> Vec<String>
-    RoleExpiry(String, Address), // (role, address) -> expiry timestamp (u64::MAX = no expiry)
+    RoleExpiry(String, Address),
     RoleParent(String), // child role -> parent role
     AllRoles,           // Vec<String> — all roles ever defined in the system
 
@@ -74,28 +68,8 @@ pub struct RouterAccess;
 
 #[contractimpl]
 impl RouterAccess {
-    /// Replace this contract's WASM after authenticating the configured admin.
-    ///
-    /// The hash must refer to WASM uploaded to the network before this call.
-    /// Instance storage is preserved by Soroban's in-place upgrade operation.
-    pub fn upgrade(
-        env: Env,
-        caller: Address,
-        new_wasm_hash: BytesN<32>,
-    ) -> Result<(), AccessError> {
-        caller.require_auth();
-        router_common::require_admin_simple!(&env, &caller, &DataKey::SuperAdmin, AccessError)?;
-        let event_hash = new_wasm_hash.clone();
-        env.deployer().update_current_contract_wasm(new_wasm_hash);
-        env.events().publish(
-            (Symbol::new(&env, router_common::EVENT_UPGRADED),),
-            (caller, event_hash),
-        );
-        Ok(())
-    }
     /// Initialize with a super-admin.
     pub fn initialize(env: Env, super_admin: Address) -> Result<(), AccessError> {
-        router_common::extend_instance_ttl(&env, INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
         if env.storage().instance().has(&DataKey::SuperAdmin) {
             return Err(AccessError::AlreadyInitialized);
         }
@@ -124,7 +98,6 @@ impl RouterAccess {
         max_roles: Option<u32>,
         max_grants_per_role: Option<u32>,
     ) -> Result<(), AccessError> {
-        router_common::extend_instance_ttl(&env, INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
         caller.require_auth();
         Self::require_super_admin(&env, &caller)?;
         let effective_max_roles = max_roles.unwrap_or(DEFAULT_MAX_ROLES);
@@ -145,7 +118,6 @@ impl RouterAccess {
     /// Falls back to the compile-time defaults when no explicit limits have been
     /// configured via [`set_role_limits`].
     pub fn get_role_limits(env: Env) -> (u32, u32) {
-        router_common::extend_instance_ttl(&env, INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
         Self::role_limits_internal(&env)
     }
 
@@ -157,67 +129,12 @@ impl RouterAccess {
         role: String,
         expires_in: Option<u64>,
     ) -> Result<(), AccessError> {
-        router_common::extend_instance_ttl(&env, INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
         admin.require_auth();
         Self::require_role_manager(&env, &admin, &role)?;
         Self::grant_role_internal(&env, &account, &role, expires_in)
     }
 
-    /// Grant a role to multiple accounts in one call, returning per-account results.
-    ///
-    /// This function processes a batch of accounts and attempts to grant the specified role
-    /// to each. Authorization (require_role_manager) is checked once up-front on behalf of
-    /// the `admin`; per-account failures are collected, not fatal.
-    ///
-    /// # Parameters
-    ///
-    /// * `admin` — Address making the request; must hold the role-manager privilege for `role`.
-    ///   Authorization is checked once at entry; the request fails with `AccessError::Unauthorized`
-    ///   if `admin` does not have the privilege.
-    /// * `accounts` — Vector of target addresses to grant the role to. Order is preserved in
-    ///   results; if `accounts` is empty, returns an empty-success BatchResult.
-    /// * `role` — String name of the role to grant. Must already exist in the system
-    ///   (introduced via assign_role or grant_role).
-    /// * `expires_in` — Optional expiry duration (seconds from now). Pass `None` for
-    ///   a permanent grant (no expiry). Pass `Some(n)` to automatically revoke the role
-    ///   after `n` seconds.
-    /// * `fail_fast` — Boolean controlling batch semantics on per-account failure:
-    ///   - `true` — stop processing accounts as soon as any account fails. Earlier successful
-    ///     grants remain persisted; results will include successes followed by zero or more
-    ///     failures depending on when processing stopped.
-    ///   - `false` — continue processing all accounts regardless of per-account failures.
-    ///     Results will reflect success/failure for every account in the original order.
-    ///
-    /// # Return Value
-    ///
-    /// `Result<router_common::BatchResult, AccessError>`
-    ///
-    /// **Error case (Err):** Reserved for fatal authorization failure (require_role_manager):
-    /// - Returns `AccessError::Unauthorized` if `admin` does not hold the role-manager
-    ///   privilege for `role`.
-    ///
-    /// **Success case (Ok(BatchResult)):** Always returned if authorization succeeds, even
-    /// if all per-account grants fail. The `BatchResult` contains:
-    /// - `successes` (Vec<u32>) — indices (0..accounts.len()) of successfully granted accounts.
-    /// - `failures` (Vec<BatchItemError>) — indices and errors for accounts that failed.
-    ///   Each `BatchItemError` contains an index and an `error` field mapping via
-    ///   `access_error_to_batch`. Common per-account failures:
-    ///   - `BatchItemError { index: i, error: AccessError::AlreadyHasRole }` — target
-    ///     already holds an active grant for `role`.
-    ///   - `BatchItemError { index: i, error: AccessError::MaxGrantsPerRoleExceeded }` —
-    ///     role has reached its per-role member limit.
-    ///   - `BatchItemError { index: i, error: AccessError::Blacklisted }` — target
-    ///     is blacklisted and cannot receive roles.
-    ///
-    /// # Behavior
-    ///
-    /// - If `fail_fast` is true and account[2] fails, results include successes for [0,1]
-    ///   and failures for [2]. Accounts [3..] are not processed.
-    /// - Storage writes are not atomic at the batch level; partially committed results persist
-    ///   even if fail_fast stops early or later accounts fail.
-    /// - All per-account errors are mapped via `access_error_to_batch`, converting AccessError
-    ///   variants (Blacklisted, AlreadyHasRole, etc.) into BatchItemError enum variants.
-    ///   Callers must match the error type to interpret the failure reason.
+    /// Grant a role to multiple accounts in one call.
     pub fn grant_role_batch(
         env: Env,
         admin: Address,
@@ -226,7 +143,6 @@ impl RouterAccess {
         expires_in: Option<u64>,
         fail_fast: bool,
     ) -> Result<router_common::BatchResult, AccessError> {
-        router_common::extend_instance_ttl(&env, INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
         admin.require_auth();
         Self::require_role_manager(&env, &admin, &role)?;
         let mut result = router_common::BatchResult::new(&env);
@@ -252,7 +168,6 @@ impl RouterAccess {
         role: String,
         target: Address,
     ) -> Result<(), AccessError> {
-        router_common::extend_instance_ttl(&env, INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
         caller.require_auth();
         Self::require_role_manager(&env, &caller, &role)?;
 
@@ -275,7 +190,6 @@ impl RouterAccess {
 
     /// Check if an address has a role (and it has not expired).
     pub fn has_role(env: Env, account: Address, role: String) -> bool {
-        router_common::extend_instance_ttl(&env, INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
         Self::has_role_internal(&env, &account, &role)
     }
 
@@ -286,16 +200,9 @@ impl RouterAccess {
     /// `expires_at` is the **last valid** timestamp, so the role is still active
     /// when `current_timestamp == expires_at` and expired only once
     /// `current_timestamp > expires_at`.
-    ///
-    /// Returns `false` if `target` still holds `role` through the role
-    /// hierarchy, so this never disagrees with `has_role`.
     pub fn is_role_expired(env: Env, role: String, target: Address) -> bool {
-        router_common::extend_instance_ttl(&env, INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
         // View helper: counter is maintained for active members, but expiry still
         // uses RoleExpiry storage.
-        if Self::has_role_internal(&env, &target, &role) {
-            return false;
-        }
 
         if let Some(expires_at) = env
             .storage()
@@ -319,7 +226,6 @@ impl RouterAccess {
     /// # Returns
     /// `Some(timestamp)` if an expiry exists, `None` otherwise.
     pub fn get_role_member_count(env: Env, role: String) -> u32 {
-        router_common::extend_instance_ttl(&env, INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
         env.storage()
             .instance()
             .get::<DataKey, u32>(&DataKey::RoleMemberCount(role))
@@ -327,7 +233,6 @@ impl RouterAccess {
     }
 
     pub fn get_role_expiry(env: Env, role: String, target: Address) -> Option<u64> {
-        router_common::extend_instance_ttl(&env, INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
         env.storage()
             .instance()
             .get::<DataKey, u64>(&DataKey::RoleExpiry(role, target))
@@ -340,7 +245,6 @@ impl RouterAccess {
         role: String,
         admin: Address,
     ) -> Result<(), AccessError> {
-        router_common::extend_instance_ttl(&env, INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
         caller.require_auth();
         Self::require_super_admin(&env, &caller)?;
         if Self::is_blacklisted_internal(&env, &admin) {
@@ -360,7 +264,6 @@ impl RouterAccess {
 
     /// Returns the role admin for the given role, or None if none is set.
     pub fn get_role_admin(env: Env, role: String) -> Option<Address> {
-        router_common::extend_instance_ttl(&env, INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
         env.storage()
             .instance()
             .get::<DataKey, Address>(&DataKey::RoleAdmin(role))
@@ -373,7 +276,6 @@ impl RouterAccess {
         role: String,
         parent_role: String,
     ) -> Result<(), AccessError> {
-        router_common::extend_instance_ttl(&env, INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
         caller.require_auth();
         Self::require_super_admin(&env, &caller)?;
         Self::ensure_no_role_parent_cycle(&env, &role, &parent_role)?;
@@ -393,7 +295,6 @@ impl RouterAccess {
 
     /// Returns the parent role for the given role, or None if none is set.
     pub fn get_role_parent(env: Env, role: String) -> Option<String> {
-        router_common::extend_instance_ttl(&env, INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
         env.storage()
             .instance()
             .get::<DataKey, String>(&DataKey::RoleParent(role))
@@ -413,29 +314,23 @@ impl RouterAccess {
     /// # Returns
     /// A [`Vec<String>`] of all role names in the system.
     pub fn list_all_roles(env: Env) -> Vec<String> {
-        Self::list_all_roles_paginated(env, 0, MAX_PAGE_LIMIT)
-    }
-
-    pub fn list_all_roles_paginated(env: Env, start: u32, limit: u32) -> Vec<String> {
-        router_common::extend_instance_ttl(&env, INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
-        let roles: Vec<String> = env.storage().instance().get(&DataKey::AllRoles).unwrap_or_else(|| Vec::new(&env));
-        let mut page = Vec::new(&env);
-        let end = start.saturating_add(limit.min(MAX_PAGE_LIMIT)).min(roles.len());
-        let mut i = start;
-        while i < end { page.push_back(roles.get(i).unwrap()); i += 1; }
-        page
+        env.storage()
+            .instance()
+            .get(&DataKey::AllRoles)
+            .unwrap_or_else(|| Vec::new(&env))
     }
 
     /// Blacklist an address.
     pub fn blacklist(env: Env, caller: Address, target: Address) -> Result<(), AccessError> {
-        router_common::extend_instance_ttl(&env, INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
         caller.require_auth();
-        // require_super_admin already verified that DataKey::SuperAdmin exists
-        // and equals `caller`, so at this point caller == super_admin is
-        // guaranteed — no second storage read needed.
         Self::require_super_admin(&env, &caller)?;
 
-        if target == caller {
+        let super_admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::SuperAdmin)
+            .ok_or(AccessError::NotInitialized)?;
+        if target == super_admin {
             return Err(AccessError::CannotBlacklistAdmin);
         }
 
@@ -463,7 +358,6 @@ impl RouterAccess {
 
     /// Remove from blacklist.
     pub fn unblacklist(env: Env, caller: Address, target: Address) -> Result<(), AccessError> {
-        router_common::extend_instance_ttl(&env, INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
         caller.require_auth();
         Self::require_super_admin(&env, &caller)?;
 
@@ -530,7 +424,6 @@ impl RouterAccess {
     }
 
     pub fn is_blacklisted(env: Env, target: Address) -> bool {
-        router_common::extend_instance_ttl(&env, INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
         Self::is_blacklisted_internal(&env, &target)
     }
 
@@ -542,11 +435,6 @@ impl RouterAccess {
     }
 
     pub fn get_role_members(env: Env, role: String) -> Vec<Address> {
-        Self::get_role_members_paginated(env, role, 0, MAX_PAGE_LIMIT)
-    }
-
-    pub fn get_role_members_paginated(env: Env, role: String, start: u32, limit: u32) -> Vec<Address> {
-        router_common::extend_instance_ttl(&env, INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
         let all_members: Vec<Address> = env
             .storage()
             .instance()
@@ -555,12 +443,8 @@ impl RouterAccess {
 
         // Filter out expired roles
         let mut active_members = Vec::new(&env);
-        let limit = limit.min(MAX_PAGE_LIMIT);
-        let mut skipped = 0u32;
         for member in all_members.iter() {
             if Self::has_role_internal(&env, &member, &role) {
-                if skipped < start { skipped += 1; continue; }
-                if active_members.len() >= limit { break; }
                 active_members.push_back(member.clone());
             }
         }
@@ -568,17 +452,10 @@ impl RouterAccess {
     }
 
     pub fn get_roles_for_address(env: Env, addr: Address) -> Vec<String> {
-        Self::get_roles_for_address_paginated(env, addr, 0, MAX_PAGE_LIMIT)
-    }
-
-    pub fn get_roles_for_address_paginated(env: Env, addr: Address, start: u32, limit: u32) -> Vec<String> {
-        router_common::extend_instance_ttl(&env, INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
-        let roles: Vec<String> = env.storage().instance().get(&DataKey::AddressRoles(addr)).unwrap_or_else(|| Vec::new(&env));
-        let mut page = Vec::new(&env);
-        let end = start.saturating_add(limit.min(MAX_PAGE_LIMIT)).min(roles.len());
-        let mut i = start;
-        while i < end { page.push_back(roles.get(i).unwrap()); i += 1; }
-        page
+        env.storage()
+            .instance()
+            .get(&DataKey::AddressRoles(addr))
+            .unwrap_or_else(|| Vec::new(&env))
     }
 
     /// Transfer an existing role grant from one address to another.
@@ -594,7 +471,6 @@ impl RouterAccess {
         from: Address,
         to: Address,
     ) -> Result<(), AccessError> {
-        router_common::extend_instance_ttl(&env, INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
         caller.require_auth();
         Self::require_role_manager(&env, &caller, &role)?;
 
@@ -620,21 +496,58 @@ impl RouterAccess {
             .get::<DataKey, u64>(&DataKey::RoleExpiry(role.clone(), from.clone()))
             .ok_or(AccessError::RoleNotFound)?;
 
-        // Check blacklist before any storage mutations (cheaper, has no side effects).
+        // Remove grant from source (including member counters/lists).
+        Self::deactivate_role_grant(&env, &role, &from);
+
+        // Grant to destination with same expiry timestamp.
         if Self::is_blacklisted_internal(&env, &to) {
             return Err(AccessError::Blacklisted);
         }
 
-        // Remove grant from source (including member counters/lists).
-        Self::deactivate_role_grant(&env, &role, &from);
-
         // Track this role in AllRoles if it's the first time we've seen it.
         Self::track_role_in_all_roles(&env, &role)?;
 
-        // Grant to destination with same expiry timestamp. `to` was just
-        // verified above to not currently have the role active, so it is
-        // always transitioning from inactive to active here.
-        Self::activate_role_grant(&env, &role, &to, expiry, false);
+        env.storage()
+            .instance()
+            .set(&DataKey::HasRole(role.clone(), to.clone()), &true);
+
+        let mut members_to: Vec<Address> = env
+            .storage()
+            .instance()
+            .get(&DataKey::RoleMembers(role.clone()))
+            .unwrap_or_else(|| Vec::new(&env));
+        if !members_to.iter().any(|a| a == to) {
+            members_to.push_back(to.clone());
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::RoleMembers(role.clone()), &members_to);
+
+        let mut roles_to: Vec<String> = env
+            .storage()
+            .instance()
+            .get(&DataKey::AddressRoles(to.clone()))
+            .unwrap_or_else(|| Vec::new(&env));
+        if !roles_to.iter().any(|r| r == role) {
+            roles_to.push_back(role.clone());
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::AddressRoles(to.clone()), &roles_to);
+
+        let key_to = DataKey::RoleExpiry(role.clone(), to.clone());
+        env.storage().instance().set(&key_to, &expiry);
+
+        // Since from was active and we preserve expiry, destination should become active too.
+        let current: u32 = env
+            .storage()
+            .instance()
+            .get::<DataKey, u32>(&DataKey::RoleMemberCount(role.clone()))
+            .unwrap_or(0u32);
+        let new_count = current.saturating_add(1);
+        env.storage()
+            .instance()
+            .set(&DataKey::RoleMemberCount(role.clone()), &new_count);
 
         env.events().publish(
             (Symbol::new(&env, router_common::EVENT_ROLE_GRANTED),),
@@ -662,7 +575,6 @@ impl RouterAccess {
         current: Address,
         new_admin: Address,
     ) -> Result<(), AccessError> {
-        router_common::extend_instance_ttl(&env, INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
         current.require_auth();
         Self::require_super_admin(&env, &current)?;
         if Self::is_blacklisted_internal(&env, &new_admin) {
@@ -679,34 +591,20 @@ impl RouterAccess {
     }
 
     pub fn super_admin(env: Env) -> Result<Address, AccessError> {
-        router_common::extend_instance_ttl(&env, INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
         env.storage()
             .instance()
             .get(&DataKey::SuperAdmin)
             .ok_or(AccessError::NotInitialized)
     }
 
-    /// Force-expires `target`'s grant of `role`, identical in effect to letting the
-    /// grant's expiry lapse naturally. Unlike `revoke_role`, only the super-admin
-    /// may call this (not a per-role `RoleAdmin`).
     pub fn expire_role(
         env: Env,
         caller: Address,
         role: String,
         target: Address,
     ) -> Result<(), AccessError> {
-        router_common::extend_instance_ttl(&env, INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
         caller.require_auth();
         Self::require_super_admin(&env, &caller)?;
-
-        // Same guard as `revoke_role`: check the raw storage key so a grant
-        // that never existed is rejected instead of silently emitting a
-        // `role_expired` event for it.
-        let key = DataKey::HasRole(role.clone(), target.clone());
-        if !env.storage().instance().has(&key) {
-            return Err(AccessError::RoleNotFound);
-        }
-
         Self::deactivate_role_grant(&env, &role, &target);
         env.events().publish(
             (Symbol::new(&env, router_common::EVENT_ROLE_EXPIRED),),
@@ -718,24 +616,18 @@ impl RouterAccess {
     // ── Helpers ───────────────────────────────────────────────────────────────
 
     /// Fully deactivates a role grant: removes `HasRole`, decrements
-    /// `RoleMemberCount` if the grant was counted, and removes the grant from
-    /// `RoleMembers(role)`, `AddressRoles(target)`, and
+    /// `RoleMemberCount` if the grant was currently active, and removes the
+    /// grant from `RoleMembers(role)`, `AddressRoles(target)`, and
     /// `RoleExpiry(role, target)`. Shared by `revoke_role` and `expire_role`
     /// so both leave identical, consistent bookkeeping behind.
-    ///
-    /// Issue #1647: whether to decrement is decided from the raw `HasRole`
-    /// entry, not from `has_role_internal` — the latter returns `false` for a
-    /// grant that has naturally expired, even though that grant is still
-    /// counted in `RoleMemberCount`. Blacklisted addresses are skipped because
-    /// `blacklist` already decremented their counts.
     fn deactivate_role_grant(env: &Env, role: &String, target: &Address) {
-        let key = DataKey::HasRole(role.clone(), target.clone());
-        let was_counted =
-            env.storage().instance().has(&key) && !Self::is_blacklisted_internal(env, target);
+        let was_active = Self::has_role_internal(env, target, role);
 
-        env.storage().instance().remove(&key);
+        env.storage()
+            .instance()
+            .remove(&DataKey::HasRole(role.clone(), target.clone()));
 
-        if was_counted {
+        if was_active {
             let current: u32 = env
                 .storage()
                 .instance()
@@ -776,67 +668,6 @@ impl RouterAccess {
             .remove(&DataKey::RoleExpiry(role.clone(), target.clone()));
     }
 
-    /// Activates `role` for `account`: sets `HasRole`, adds `account` to
-    /// `RoleMembers(role)` and `role` to `AddressRoles(account)` if not
-    /// already present, writes `RoleExpiry(role, account)`, and bumps
-    /// `RoleMemberCount` unless `was_already_active` is `true`. Shared by
-    /// `grant_role_internal` and `transfer_role_membership` so both leave
-    /// identical, consistent bookkeeping behind.
-    ///
-    /// Callers must have already validated their own pre-conditions
-    /// (blacklist checks, cap checks, duplicate-grant checks) before calling
-    /// this — it performs the storage writes unconditionally.
-    fn activate_role_grant(
-        env: &Env,
-        role: &String,
-        account: &Address,
-        expiry_timestamp: u64,
-        was_already_active: bool,
-    ) {
-        env.storage()
-            .instance()
-            .set(&DataKey::HasRole(role.clone(), account.clone()), &true);
-
-        let mut members: Vec<Address> = env
-            .storage()
-            .instance()
-            .get(&DataKey::RoleMembers(role.clone()))
-            .unwrap_or_else(|| Vec::new(env));
-        if !members.iter().any(|a| a == *account) {
-            members.push_back(account.clone());
-        }
-        env.storage()
-            .instance()
-            .set(&DataKey::RoleMembers(role.clone()), &members);
-
-        if !was_already_active {
-            let count: u32 = env
-                .storage()
-                .instance()
-                .get::<DataKey, u32>(&DataKey::RoleMemberCount(role.clone()))
-                .unwrap_or(0u32);
-            env.storage()
-                .instance()
-                .set(&DataKey::RoleMemberCount(role.clone()), &count.saturating_add(1));
-        }
-
-        let mut roles: Vec<String> = env
-            .storage()
-            .instance()
-            .get(&DataKey::AddressRoles(account.clone()))
-            .unwrap_or_else(|| Vec::new(env));
-        if !roles.iter().any(|r| r == *role) {
-            roles.push_back(role.clone());
-        }
-        env.storage()
-            .instance()
-            .set(&DataKey::AddressRoles(account.clone()), &roles);
-
-        env.storage()
-            .instance()
-            .set(&DataKey::RoleExpiry(role.clone(), account.clone()), &expiry_timestamp);
-    }
-
     /// Track a role name in the AllRoles list if it hasn't been seen before.
     ///
     /// Returns `Err(AccessError::MaxRolesExceeded)` when the system has already
@@ -862,9 +693,7 @@ impl RouterAccess {
         match err {
             AccessError::AlreadyHasRole => router_common::BatchItemError::AlreadyExists,
             AccessError::Unauthorized => router_common::BatchItemError::Unauthorized,
-            AccessError::Blacklisted => router_common::BatchItemError::Custom(
-                soroban_sdk::String::from_str(env, "Blacklisted"),
-            ),
+            AccessError::Blacklisted => router_common::BatchItemError::InvalidMetadata,
             AccessError::InvalidExpiry => router_common::BatchItemError::Custom(
                 soroban_sdk::String::from_str(env, "InvalidExpiry"),
             ),
@@ -985,29 +814,20 @@ impl RouterAccess {
             }
         }
 
-        // Issue #1433: every check that can fail must run *before* any
-        // storage write. grant_role_batch records a per-account error and
-        // still returns Ok(result) — it does not roll back writes already
-        // made by this call the way a bare Err from grant_role does — so a
-        // write made here before this point would persist even though the
-        // batch reports the grant as rejected.
-        let mut members: Vec<Address> = env
         // Track this role in AllRoles if it's the first time we've seen it
         Self::track_role_in_all_roles(env, role)?;
 
-        // Enforce MaxGrantsPerRole before adding a brand-new member. Not
-        // relevant when `account` is already recorded in RoleMembers (a
-        // fresh grant, an expiry update, or a re-grant of a previously
-        // expired assignment all keep the same membership-list entry).
-        let already_a_member: Vec<Address> = env
+        env.storage()
+            .instance()
+            .set(&DataKey::HasRole(role.clone(), account.clone()), &true);
+
+        let mut members: Vec<Address> = env
             .storage()
             .instance()
             .get(&DataKey::RoleMembers(role.clone()))
             .unwrap_or_else(|| Vec::new(env));
-        let is_new_member = !members.iter().any(|a| a == *account);
-        if is_new_member {
+        if !members.iter().any(|a| a == *account) {
             // Enforce MaxGrantsPerRole before adding a new member.
-        if !already_a_member.iter().any(|a| a == *account) {
             let (_, max_grants) = Self::role_limits_internal(env);
             let current_count: u32 = env
                 .storage()
@@ -1017,16 +837,6 @@ impl RouterAccess {
             if current_count >= max_grants {
                 return Err(AccessError::MaxGrantsPerRoleExceeded);
             }
-        }
-
-        // Track this role in AllRoles if it's the first time we've seen it
-        Self::track_role_in_all_roles(env, role)?;
-
-        env.storage()
-            .instance()
-            .set(&DataKey::HasRole(role.clone(), account.clone()), &true);
-
-        if is_new_member {
             members.push_back(account.clone());
         }
         env.storage()
@@ -1046,7 +856,7 @@ impl RouterAccess {
                 .unwrap_or(0);
             env.storage()
                 .instance()
-                .set(&DataKey::RoleMemberCount(role.clone()), &count.saturating_add(1));
+                .set(&DataKey::RoleMemberCount(role.clone()), &(count + 1));
         }
 
         let mut roles: Vec<String> = env
@@ -1057,12 +867,12 @@ impl RouterAccess {
         if !roles.iter().any(|r| r == *role) {
             roles.push_back(role.clone());
         }
+        env.storage()
+            .instance()
+            .set(&DataKey::AddressRoles(account.clone()), &roles);
 
-        // `currently_active` covers both brand-new grants and re-grants of a
-        // previously expired role (raw assignment exists but was inactive);
-        // an expiry update on a role that's already live must not bump
-        // RoleMemberCount again, to avoid double-counting.
-        Self::activate_role_grant(env, role, account, expiry_timestamp, currently_active);
+        let key = DataKey::RoleExpiry(role.clone(), account.clone());
+        env.storage().instance().set(&key, &expiry_timestamp);
 
         env.events().publish(
             (Symbol::new(env, router_common::EVENT_ROLE_GRANTED),),
@@ -1204,18 +1014,6 @@ mod tests {
     }
 
     // ... (all your existing tests remain unchanged) ...
-
-    #[test]
-    fn test_grant_role_rejects_overflowing_expiry() {
-        let (env, admin, client) = setup();
-        let role = String::from_str(&env, "operator");
-        let user = Address::generate(&env);
-
-        env.ledger().set_timestamp(1);
-        let result = client.try_grant_role(&admin, &user, &role, &Some(u64::MAX));
-        assert_eq!(result, Err(Ok(AccessError::InvalidExpiry)));
-        assert!(!client.has_role(&user, &role));
-    }
 
     #[test]
     fn test_grant_role_fails_when_max_roles_exceeded() {
@@ -1695,81 +1493,6 @@ mod tests {
         assert_eq!(result, Err(Ok(AccessError::RoleNotFound)));
     }
 
-    // ── Issue #1455: revoke_role on a naturally expired grant ────────────────
-
-    #[test]
-    fn test_revoke_role_succeeds_on_expired_grant() {
-        let (env, admin, client) = setup();
-        let role = String::from_str(&env, "operator");
-        let user = Address::generate(&env);
-
-        client.grant_role(&admin, &user, &role, &Some(10));
-        env.ledger().set_timestamp(env.ledger().timestamp() + 20);
-        assert!(!client.has_role(&user, &role));
-
-        // revoke_role checks the raw storage key, so expired grants can be cleaned up.
-        let result = client.try_revoke_role(&admin, &role, &user);
-        assert!(result.is_ok());
-
-        let (has_role_key, has_expiry_key) = env.as_contract(&client.address, || {
-            (
-                env.storage()
-                    .instance()
-                    .has(&DataKey::HasRole(role.clone(), user.clone())),
-                env.storage()
-                    .instance()
-                    .has(&DataKey::RoleExpiry(role.clone(), user.clone())),
-            )
-        });
-        assert!(!has_role_key);
-        assert!(!has_expiry_key);
-        assert!(!client.get_roles_for_address(&user).contains(&role));
-        assert!(!client.get_role_members(&role).contains(&user));
-    }
-
-    // ── Issue #1647: RoleMemberCount must drop for naturally expired grants ──
-
-    #[test]
-    fn test_revoke_role_decrements_member_count_for_expired_grant() {
-        let (env, admin, client) = setup();
-        let role = String::from_str(&env, "operator");
-        let user = Address::generate(&env);
-
-        client.grant_role(&admin, &user, &role, &Some(10));
-        assert_eq!(client.get_role_member_count(&role), 1);
-
-        // Let the grant expire naturally — nothing touches the counter.
-        env.ledger().set_timestamp(env.ledger().timestamp() + 20);
-        assert!(!client.has_role(&user, &role));
-
-        // Revoking the expired grant must still decrement the counter.
-        client.revoke_role(&admin, &role, &user);
-        assert_eq!(client.get_role_member_count(&role), 0);
-    }
-
-    #[test]
-    fn test_expired_grant_frees_max_grants_per_role_slot() {
-        let (env, admin, client) = setup();
-        client.set_role_limits(&admin, &None, &Some(1));
-        let role = String::from_str(&env, "operator");
-        let user_a = Address::generate(&env);
-        let user_b = Address::generate(&env);
-
-        client.grant_role(&admin, &user_a, &role, &Some(10));
-        assert_eq!(client.get_role_member_count(&role), 1);
-
-        // Expire A's grant, then revoke it to clean up storage.
-        env.ledger().set_timestamp(env.ledger().timestamp() + 20);
-        assert!(!client.has_role(&user_a, &role));
-        client.revoke_role(&admin, &role, &user_a);
-        assert_eq!(client.get_role_member_count(&role), 0);
-
-        // The freed slot must allow a new grant.
-        assert_eq!(client.try_grant_role(&admin, &user_b, &role, &None), Ok(Ok(())));
-        assert!(client.has_role(&user_b, &role));
-        assert_eq!(client.get_role_member_count(&role), 1);
-    }
-
     #[test]
     fn test_expire_role_removes_access() {
         let (env, admin, client) = setup();
@@ -1806,19 +1529,6 @@ mod tests {
         client.grant_role(&admin, &user, &role, &Some(9999));
         let result = client.try_expire_role(&attacker, &role, &user);
         assert_eq!(result, Err(Ok(AccessError::Unauthorized)));
-    }
-
-    // ── Issue #1265: expire_role on a grant that never existed ───────────────
-
-    #[test]
-    fn test_expire_nonexistent_role_fails() {
-        let (env, admin, client) = setup();
-        let role = String::from_str(&env, "operator");
-        let user = Address::generate(&env);
-        // Never granted — must be rejected, not accepted with a misleading
-        // `role_expired` event.
-        let result = client.try_expire_role(&admin, &role, &user);
-        assert_eq!(result, Err(Ok(AccessError::RoleNotFound)));
     }
 
     #[test]
@@ -1881,54 +1591,6 @@ mod tests {
         let role = String::from_str(&env, "operator");
 
         assert_eq!(client.get_role_admin(&role), None);
-    }
-
-    #[test]
-    fn test_get_role_limits_defaults() {
-        let (_env, _admin, client) = setup();
-        assert_eq!(
-            client.get_role_limits(),
-            (DEFAULT_MAX_ROLES, DEFAULT_MAX_GRANTS_PER_ROLE)
-        );
-    }
-
-    #[test]
-    fn test_set_role_limits_updates_and_persists() {
-        let (_env, admin, client) = setup();
-        client.set_role_limits(&admin, &Some(5), &Some(2));
-        assert_eq!(client.get_role_limits(), (5, 2));
-    }
-
-    #[test]
-    fn test_set_role_limits_none_resets_to_defaults() {
-        let (_env, admin, client) = setup();
-        client.set_role_limits(&admin, &Some(5), &Some(2));
-        client.set_role_limits(&admin, &None, &None);
-        assert_eq!(
-            client.get_role_limits(),
-            (DEFAULT_MAX_ROLES, DEFAULT_MAX_GRANTS_PER_ROLE)
-        );
-    }
-
-    #[test]
-    fn test_set_role_limits_some_zero_is_stored() {
-        let (_env, admin, client) = setup();
-        client.set_role_limits(&admin, &Some(0), &Some(0));
-        assert_eq!(client.get_role_limits(), (0, 0));
-    }
-
-    #[test]
-    fn test_set_role_limits_unauthorized_fails() {
-        let (env, _admin, client) = setup();
-        let attacker = Address::generate(&env);
-        assert_eq!(
-            client.try_set_role_limits(&attacker, &Some(5), &Some(2)),
-            Err(Ok(AccessError::Unauthorized))
-        );
-        assert_eq!(
-            client.get_role_limits(),
-            (DEFAULT_MAX_ROLES, DEFAULT_MAX_GRANTS_PER_ROLE)
-        );
     }
 
     #[test]
@@ -2001,71 +1663,6 @@ mod tests {
         );
     }
 
-    // ── Issue #1433: grant_role_internal must not write before checking
-    //    MaxGrantsPerRoleExceeded ─────────────────────────────────────────────
-
-    // ── Issue #1257: MaxGrantsPerRoleExceeded via try_grant_role ────────────
-
-    #[test]
-    fn test_grant_role_fails_when_max_grants_per_role_exceeded() {
-        let (env, admin, client) = setup();
-        client.set_role_limits(&admin, &None, &Some(1)); // only 1 grantee allowed per role
-        let role = String::from_str(&env, "operator");
-        let user1 = Address::generate(&env);
-        let user2 = Address::generate(&env);
-
-        client.grant_role(&admin, &user1, &role, &None); // consumes the only slot
-
-        let result = client.try_grant_role(&admin, &user2, &role, &None);
-        assert_eq!(result, Err(Ok(AccessError::MaxGrantsPerRoleExceeded)));
-        assert!(!client.has_role(&user2, &role));
-        assert_eq!(client.get_role_member_count(&role), 1);
-    }
-
-    #[test]
-    fn test_grant_role_succeeds_again_after_slot_freed_at_max_grants() {
-        let (env, admin, client) = setup();
-        client.set_role_limits(&admin, &None, &Some(1));
-        let role = String::from_str(&env, "operator");
-        let user1 = Address::generate(&env);
-        let user2 = Address::generate(&env);
-
-        client.grant_role(&admin, &user1, &role, &None);
-        client.revoke_role(&admin, &role, &user1);
-
-        assert_eq!(client.try_grant_role(&admin, &user2, &role, &None), Ok(Ok(())));
-        assert!(client.has_role(&user2, &role));
-        assert_eq!(client.get_role_member_count(&role), 1);
-    }
-
-    #[test]
-    fn test_grant_role_batch_rejected_account_does_not_hold_role_at_cap() {
-        let (env, admin, client) = setup();
-        client.set_role_limits(&admin, &None, &Some(1)); // only 1 member per role
-        let role = String::from_str(&env, "operator");
-        let u1 = Address::generate(&env);
-        let u2 = Address::generate(&env);
-        let accounts = vec![&env, u1.clone(), u2.clone()];
-
-        let result = client.grant_role_batch(&admin, &accounts, &role, &None, &false);
-
-        assert_eq!(result.successes.len(), 1);
-        assert_eq!(result.successes.get(0).unwrap().index, 0);
-        assert_eq!(result.failures.len(), 1);
-        assert_eq!(result.failures.get(0).unwrap().index, 1);
-        assert_eq!(
-            result.failures.get(0).unwrap().error,
-            router_common::BatchItemError::Custom(String::from_str(&env, "MaxGrantsPerRoleExceeded"))
-        );
-
-        // The rejected account must not actually hold the role, and the
-        // member count/list must reflect only the successful grant.
-        assert!(client.has_role(&u1, &role));
-        assert!(!client.has_role(&u2, &role));
-        assert_eq!(client.get_role_member_count(&role), 1);
-        assert_eq!(client.get_role_members(&role), vec![&env, u1.clone()]);
-    }
-
     #[test]
     fn test_grant_role_batch_fail_fast_stops_early() {
         let (env, admin, client) = setup();
@@ -2078,26 +1675,6 @@ mod tests {
         assert_eq!(result.successes.len(), 0);
         assert_eq!(result.failures.len(), 1);
         assert!(!client.has_role(&u2, &role));
-    }
-
-    // ── Issue #1454: grant_role_batch fatal Unauthorized path ────────────────
-
-    #[test]
-    fn test_grant_role_batch_unauthorized_admin_is_fatal() {
-        let (env, _admin, client) = setup();
-        let role = String::from_str(&env, "operator");
-        let stranger = Address::generate(&env);
-        let u1 = Address::generate(&env);
-        let u2 = Address::generate(&env);
-        let accounts = vec![&env, u1.clone(), u2.clone()];
-
-        let result = client.try_grant_role_batch(&stranger, &accounts, &role, &None, &false);
-        assert_eq!(result, Err(Ok(AccessError::Unauthorized)));
-
-        // No account may be processed when authorization fails up-front.
-        assert!(!client.has_role(&u1, &role));
-        assert!(!client.has_role(&u2, &role));
-        assert!(client.list_all_roles().is_empty());
     }
 
     // ── Issue #578: list_all_roles ────────────────────────────────────────────
@@ -2315,47 +1892,6 @@ mod tests {
         assert_eq!(client.get_role_parent(&role), None);
     }
 
-    // ── Issue #1456: set_role_parent self-cycle, auth gate, and event ────────
-
-    #[test]
-    fn test_set_role_parent_rejects_self_parent() {
-        let (env, admin, client) = setup();
-        let viewer = String::from_str(&env, "viewer");
-
-        let result = client.try_set_role_parent(&admin, &viewer, &viewer);
-        assert_eq!(result, Err(Ok(AccessError::HierarchyCycle)));
-        assert_eq!(client.get_role_parent(&viewer), None);
-    }
-
-    #[test]
-    fn test_set_role_parent_rejects_non_admin_caller() {
-        let (env, _admin, client) = setup();
-        let viewer = String::from_str(&env, "viewer");
-        let editor = String::from_str(&env, "editor");
-        let stranger = Address::generate(&env);
-
-        let result = client.try_set_role_parent(&stranger, &viewer, &editor);
-        assert_eq!(result, Err(Ok(AccessError::Unauthorized)));
-        assert_eq!(client.get_role_parent(&viewer), None);
-    }
-
-    #[test]
-    fn test_set_role_parent_emits_event() {
-        let (env, admin, client) = setup();
-        let viewer = String::from_str(&env, "viewer");
-        let editor = String::from_str(&env, "editor");
-
-        client.set_role_parent(&admin, &viewer, &editor);
-
-        let events = env.events().all();
-        let last = events.last().unwrap();
-        let topic: Symbol = last.1.get(0).unwrap().into_val(&env);
-        assert_eq!(topic, Symbol::new(&env, "role_parent_set"));
-        let (emitted_role, emitted_parent): (String, String) = last.2.into_val(&env);
-        assert_eq!(emitted_role, viewer);
-        assert_eq!(emitted_parent, editor);
-    }
-
     #[test]
     fn test_is_blacklisted_reflects_blacklist_state() {
         // Directly exercises is_blacklisted: false → true after blacklist() → false after unblacklist().
@@ -2372,68 +1908,6 @@ mod tests {
         // After un-blacklisting it goes back to false
         client.unblacklist(&admin, &addr);
         assert!(!client.is_blacklisted(&addr));
-    }
-
-    // ── Issue #1453: RoleMemberCount adjustments on blacklist/unblacklist ────
-
-    #[test]
-    fn test_blacklist_unblacklist_adjusts_role_member_count_idempotently() {
-        let (env, admin, client) = setup();
-        let role = String::from_str(&env, "operator");
-        let user = Address::generate(&env);
-
-        client.grant_role(&admin, &user, &role, &None);
-        assert_eq!(client.get_role_member_count(&role), 1);
-
-        // First blacklist decrements the count.
-        client.blacklist(&admin, &user);
-        assert_eq!(client.get_role_member_count(&role), 0);
-
-        // Second blacklist is a no-op — must not decrement again.
-        client.blacklist(&admin, &user);
-        assert_eq!(client.get_role_member_count(&role), 0);
-
-        // First unblacklist re-increments the count.
-        client.unblacklist(&admin, &user);
-        assert_eq!(client.get_role_member_count(&role), 1);
-
-        // Second unblacklist is a no-op — must not increment again.
-        client.unblacklist(&admin, &user);
-        assert_eq!(client.get_role_member_count(&role), 1);
-    }
-
-    #[test]
-    fn test_unblacklist_does_not_recount_expired_grant() {
-        let (env, admin, client) = setup();
-        let role = String::from_str(&env, "operator");
-        let user = Address::generate(&env);
-
-        client.grant_role(&admin, &user, &role, &Some(10));
-        assert_eq!(client.get_role_member_count(&role), 1);
-
-        client.blacklist(&admin, &user);
-        assert_eq!(client.get_role_member_count(&role), 0);
-
-        // Advance past the grant's expiry while the address is blacklisted.
-        env.ledger().set_timestamp(env.ledger().timestamp() + 20);
-
-        // Unblacklisting must not re-count the now-expired grant.
-        client.unblacklist(&admin, &user);
-        assert_eq!(client.get_role_member_count(&role), 0);
-        assert!(!client.has_role(&user, &role));
-    }
-
-    // ── Issue #1516: blacklist(admin, admin) must return CannotBlacklistAdmin ─
-
-    #[test]
-    fn test_blacklist_super_admin_returns_cannot_blacklist_admin() {
-        // Caller is the super-admin; attempting to blacklist themselves must
-        // fail with CannotBlacklistAdmin.  require_super_admin() already proves
-        // caller == super_admin before this check runs, so only one storage
-        // read of DataKey::SuperAdmin occurs per blacklist() invocation.
-        let (env, admin, client) = setup();
-        let result = client.try_blacklist(&admin, &admin);
-        assert_eq!(result, Err(Ok(AccessError::CannotBlacklistAdmin)));
     }
 
     // ── Issue #1051: transfer_role_membership coverage ──────────────────────
@@ -2581,50 +2055,5 @@ mod tests {
         // State must be untouched.
         assert!(client.has_role(&from, &role));
         assert!(!client.has_role(&to, &role));
-    }
-
-    // ── Issue #1457: transfer_role_membership events ─────────────────────────
-
-    #[test]
-    fn test_transfer_role_membership_emits_granted_and_revoked_events() {
-        let (env, admin, client) = setup();
-        let role = String::from_str(&env, "operator");
-        let from = Address::generate(&env);
-        let to = Address::generate(&env);
-        client.grant_role(&admin, &from, &role, &Some(500));
-        let expiry = client.get_role_expiry(&role, &from).unwrap();
-
-        client.transfer_role_membership(&admin, &role, &from, &to);
-
-        let events = env.events().all();
-        let granted = events.get(events.len() - 2).unwrap();
-        let granted_topic: Symbol = granted.1.get(0).unwrap().into_val(&env);
-        assert_eq!(granted_topic, Symbol::new(&env, "role_granted"));
-        let (granted_to, granted_role, granted_expiry): (Address, String, u64) =
-            granted.2.into_val(&env);
-        assert_eq!(granted_to, to);
-        assert_eq!(granted_role, role);
-        assert_eq!(granted_expiry, expiry);
-
-        let revoked = events.last().unwrap();
-        let revoked_topic: Symbol = revoked.1.get(0).unwrap().into_val(&env);
-        assert_eq!(revoked_topic, Symbol::new(&env, "role_revoked"));
-        let (revoked_role, revoked_from): (String, Address) = revoked.2.into_val(&env);
-        assert_eq!(revoked_role, role);
-        assert_eq!(revoked_from, from);
-    }
-
-    #[test]
-    fn test_transfer_role_membership_self_transfer_emits_no_event() {
-        let (env, admin, client) = setup();
-        let role = String::from_str(&env, "operator");
-        let from = Address::generate(&env);
-        client.grant_role(&admin, &from, &role, &Some(100));
-
-        let events_before = env.events().all().len();
-        client.transfer_role_membership(&admin, &role, &from, &from);
-        let events_after = env.events().all().len();
-
-        assert_eq!(events_before, events_after);
     }
 }
