@@ -217,7 +217,10 @@ pub(crate) fn build_app(state: AppState, cors_origins: &[String]) -> Router {
         .route("/routes/:name", get(get_route_decoded))
         .route("/ws", get(websocket::ws_handler))
         .route("/openapi.json", get(openapi_json))
-        .merge(docs);
+        .merge(docs)
+        // Issue #1734: unmatched requests get the custom 404 handler instead
+        // of axum's empty default 404.
+        .fallback(handlers::not_found);
 
     // When case-insensitive route matching is enabled, normalize the request
     // path to lowercase before routing so that e.g. `/Users` matches `/users`.
@@ -296,6 +299,76 @@ pub(crate) fn register_named_route(
     Ok(router.route(path, method_router))
 }
 
+/// Joins a route-group prefix and a child path into one path with exactly
+/// one `/` between segments (Issue #1731), so nested groups concatenate:
+/// `join_route_prefix(&join_route_prefix("/api", "/v1"), "/users")` is
+/// `/api/v1/users`. Missing, doubled or trailing slashes on either side are
+/// ignored; an empty result is `/`.
+pub(crate) fn join_route_prefix(prefix: &str, path: &str) -> String {
+    let segments: Vec<&str> = prefix
+        .split('/')
+        .chain(path.split('/'))
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    format!("/{}", segments.join("/"))
+}
+
+/// Mounts `group` under `prefix` on `router` (Issue #1731). The prefix is
+/// normalized with [`join_route_prefix`] first, so `"v1"`, `"/v1"` and
+/// `"/v1/"` all nest at `/v1`, and a group nested inside another group ends
+/// up at the concatenation of both prefixes. An empty or `/` prefix merges
+/// the group instead, since axum does not allow nesting at the root.
+pub(crate) fn nest_route_group<S>(router: Router<S>, prefix: &str, group: Router<S>) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    let prefix = join_route_prefix(prefix, "");
+    if prefix == "/" {
+        router.merge(group)
+    } else {
+        router.nest(&prefix, group)
+    }
+}
+
+/// Returns the path a trailing-slash request should be redirected to, or
+/// `None` when no redirect is needed (Issue #1726).
+///
+/// The target is the path with every trailing `/` removed (`/` itself is
+/// never redirected). Because a target never ends with a slash, a request
+/// that was already redirected never qualifies again: the redirect cannot
+/// loop, even when a catch-all route (`/{*rest}`) matches both `/a/` and
+/// `/a`.
+pub(crate) fn trailing_slash_redirect_target(path: &str) -> Option<String> {
+    if path == "/" || !path.ends_with('/') {
+        return None;
+    }
+    let trimmed = path.trim_end_matches('/');
+    let target = if trimmed.is_empty() { "/" } else { trimmed };
+    if target == path {
+        None
+    } else {
+        Some(target.to_string())
+    }
+}
+
+/// Trailing-slash redirect (Issue #1726): answers `GET /a/` with a `308`
+/// to `/a`, keeping the query string, and passes every other request
+/// through. See [`trailing_slash_redirect_target`] for why this cannot
+/// produce a redirect loop with catch-all routes.
+pub(crate) async fn trailing_slash_redirect_middleware(
+    req: Request<axum::body::Body>,
+    next: Next,
+) -> Response {
+    if let Some(target) = trailing_slash_redirect_target(req.uri().path()) {
+        let location = match req.uri().query() {
+            Some(q) => format!("{}?{}", target, q),
+            None => target,
+        };
+        return axum::response::Redirect::permanent(&location).into_response();
+    }
+    next.run(req).await
+}
+
 /// Percent-decodes a route parameter, leaving undecodable sequences intact
 /// (Issue #1784).
 pub(crate) fn percent_decode_param(raw: &str) -> String {
@@ -316,6 +389,16 @@ pub(crate) fn percent_decode_param(raw: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+/// UUID route-parameter constraint (Issue #1730).
+///
+/// Accepts every valid textual UUID form, in any letter case: hyphenated
+/// (`550e8400-e29b-41d4-a716-446655440000`), braced
+/// (`{550e8400-e29b-41d4-a716-446655440000}`), simple (32 hex digits) and URN
+/// (`urn:uuid:...`). Surrounding whitespace is not accepted.
+pub(crate) fn is_valid_uuid_param(raw: &str) -> bool {
+    uuid::Uuid::try_parse(raw).is_ok()
 }
 
 /// Handler for `/routes/:name` that percent-decodes the `name` parameter
