@@ -89,6 +89,8 @@ pub enum ErrorCode {
     ContractError,
     NotFound,
     InternalError,
+    PayloadTooLarge,
+    CircuitOpen,
 }
 
 /// Structured error detail embedded in every error response.
