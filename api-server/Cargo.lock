@@ -1286,6 +1286,7 @@ dependencies = [
  "clap",
  "dashmap",
  "futures-util",
+ "regex",
  "reqwest",
  "serde",
  "serde_json",
