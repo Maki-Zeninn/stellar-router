@@ -182,6 +182,7 @@ pub async fn simulate(
             surge_multiplier: breakdown.surge_multiplier,
             high_load: breakdown.high_load,
             fee_estimated: breakdown.fee_estimated,
+            simulated: breakdown.simulated,
         },
         simulation: SimulationDetail {
             target: req.target,
