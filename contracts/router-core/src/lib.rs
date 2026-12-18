@@ -1224,6 +1224,24 @@ impl RouterCore {
         Ok(())
     }
 
+    /// Get whether the router is globally paused.
+    ///
+    /// Read-only view of the flag set by [`Self::set_paused`]. An
+    /// uninitialized contract reads as not paused.
+    ///
+    /// # Arguments
+    /// * `env` - The Soroban environment.
+    ///
+    /// # Returns
+    /// `true` while the router is paused, `false` otherwise.
+    pub fn is_paused(env: Env) -> bool {
+        router_common::extend_instance_ttl(&env, INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
+        env.storage()
+            .instance()
+            .get(&DataKey::Paused)
+            .unwrap_or(false)
+    }
+
     /// Get a route entry by name.
     ///
     /// Returns the full [`RouteEntry`] for the given `name`, or `None` if no
@@ -3690,6 +3708,18 @@ mod tests {
         );
         client.set_paused(&admin, &false);
         assert_eq!(client.resolve(&name), addr);
+    }
+
+    #[test]
+    fn test_is_paused_reflects_set_paused() {
+        let (_env, admin, client) = setup();
+        assert!(!client.is_paused());
+
+        client.set_paused(&admin, &true);
+        assert!(client.is_paused());
+
+        client.set_paused(&admin, &false);
+        assert!(!client.is_paused());
     }
 
     #[test]
