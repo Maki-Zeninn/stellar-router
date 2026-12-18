@@ -887,11 +887,44 @@ impl RouterMiddleware {
         caller.require_auth();
         router_common::require_admin_simple!(&env, &caller, &DataKey::Admin, MiddlewareError)?;
 
-        // Delegates to call_log::clear, which removes both the CallLog ring
-        // buffer *and* the CallLogSummary for the route (issue #812: previously
-        // this only cleared CallLog inline and left CallLogSummary stale) and
-        // publishes the `call_log_cleared` event.
-        call_log::clear(&env, &route);
+        // Issue #1007: preserve the documented `CallLogState.entries`
+        // pre-allocation invariant. `call_log::clear` removes the CallLog key
+        // entirely, which leaves the next `post_call` to re-grow the ring
+        // buffer one entry at a time until `log_retention` is reached again.
+        // Instead, rebuild the log pre-allocated to the route's configured
+        // capacity (mirroring `configure_route`), or remove it when the route
+        // has no retention configured.
+        if let Some(config) = env
+            .storage()
+            .instance()
+            .get::<DataKey, RouteConfig>(&DataKey::RouteConfig(route.clone()))
+        {
+            if config.log_retention > 0 {
+                let log = Self::empty_call_log(&env, &caller, &route, config.log_retention);
+                env.storage()
+                    .instance()
+                    .set(&DataKey::CallLog(route.clone()), &log);
+            } else {
+                env.storage()
+                    .instance()
+                    .remove(&DataKey::CallLog(route.clone()));
+            }
+        } else {
+            env.storage()
+                .instance()
+                .remove(&DataKey::CallLog(route.clone()));
+        }
+
+        // Also clear the aggregated summary (issue #812: previously this only
+        // cleared CallLog inline and left CallLogSummary stale) and publish the
+        // `call_log_cleared` event.
+        env.storage()
+            .instance()
+            .remove(&DataKey::CallLogSummary(route.clone()));
+        env.events().publish(
+            (Symbol::new(&env, router_common::EVENT_CALL_LOG_CLEARED),),
+            route,
+        );
         Ok(())
     }
 
