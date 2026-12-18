@@ -330,6 +330,45 @@ where
     }
 }
 
+/// Returns the path a trailing-slash request should be redirected to, or
+/// `None` when no redirect is needed (Issue #1726).
+///
+/// The target is the path with every trailing `/` removed (`/` itself is
+/// never redirected). Because a target never ends with a slash, a request
+/// that was already redirected never qualifies again: the redirect cannot
+/// loop, even when a catch-all route (`/{*rest}`) matches both `/a/` and
+/// `/a`.
+pub(crate) fn trailing_slash_redirect_target(path: &str) -> Option<String> {
+    if path == "/" || !path.ends_with('/') {
+        return None;
+    }
+    let trimmed = path.trim_end_matches('/');
+    let target = if trimmed.is_empty() { "/" } else { trimmed };
+    if target == path {
+        None
+    } else {
+        Some(target.to_string())
+    }
+}
+
+/// Trailing-slash redirect (Issue #1726): answers `GET /a/` with a `308`
+/// to `/a`, keeping the query string, and passes every other request
+/// through. See [`trailing_slash_redirect_target`] for why this cannot
+/// produce a redirect loop with catch-all routes.
+pub(crate) async fn trailing_slash_redirect_middleware(
+    req: Request<axum::body::Body>,
+    next: Next,
+) -> Response {
+    if let Some(target) = trailing_slash_redirect_target(req.uri().path()) {
+        let location = match req.uri().query() {
+            Some(q) => format!("{}?{}", target, q),
+            None => target,
+        };
+        return axum::response::Redirect::permanent(&location).into_response();
+    }
+    next.run(req).await
+}
+
 /// Percent-decodes a route parameter, leaving undecodable sequences intact
 /// (Issue #1784).
 pub(crate) fn percent_decode_param(raw: &str) -> String {

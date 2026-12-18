@@ -1839,3 +1839,73 @@ async fn test_production_router_uses_custom_not_found_handler() {
     let body: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(body["error"]["code"], json!("NOT_FOUND"));
 }
+
+// ── Issue #1726: catch-all routes must not loop on trailing-slash redirects ──
+
+#[test]
+fn test_trailing_slash_redirect_target_never_ends_with_slash() {
+    use crate::trailing_slash_redirect_target;
+
+    assert_eq!(trailing_slash_redirect_target("/a/"), Some("/a".to_string()));
+    assert_eq!(trailing_slash_redirect_target("/a/b///"), Some("/a/b".to_string()));
+    assert_eq!(trailing_slash_redirect_target("//"), Some("/".to_string()));
+    // Already-canonical paths are left alone, so a redirect target is never
+    // redirected again.
+    assert_eq!(trailing_slash_redirect_target("/a"), None);
+    assert_eq!(trailing_slash_redirect_target("/"), None);
+}
+
+fn catch_all_with_trailing_slash_redirect() -> Router {
+    Router::new()
+        .route("/{*rest}", get(|| async { "catch-all" }))
+        .layer(axum::middleware::from_fn(
+            crate::trailing_slash_redirect_middleware,
+        ))
+}
+
+#[tokio::test]
+async fn test_catch_all_with_trailing_slash_redirect_terminates() {
+    let app = catch_all_with_trailing_slash_redirect();
+
+    // Follow redirects the way a client would; the chain must end quickly.
+    let mut path = "/docs/page/".to_string();
+    let mut hops = 0;
+    let final_status = loop {
+        let resp = app
+            .clone()
+            .oneshot(Request::builder().uri(&path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        if resp.status() != StatusCode::PERMANENT_REDIRECT {
+            break resp.status();
+        }
+        hops += 1;
+        assert!(hops <= 1, "redirect loop detected at {path}");
+        path = resp
+            .headers()
+            .get("location")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+    };
+
+    assert_eq!(hops, 1);
+    assert_eq!(path, "/docs/page");
+    assert_eq!(final_status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn test_trailing_slash_redirect_keeps_query_string() {
+    let resp = catch_all_with_trailing_slash_redirect()
+        .oneshot(
+            Request::builder()
+                .uri("/docs/page/?lang=en")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::PERMANENT_REDIRECT);
+    assert_eq!(resp.headers().get("location").unwrap(), "/docs/page?lang=en");
+}
