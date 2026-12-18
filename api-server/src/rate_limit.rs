@@ -5,8 +5,14 @@
 //! unauthenticated, client-supplied override (e.g. a header) would let an
 //! attacker pick a fresh key per request and dodge the limit entirely, and
 //! would also let them grow `buckets` without bound.
+//!
+//! Individual routes can also get their own, usually tighter, cap (Issue
+//! #1725), e.g. so an expensive `/simulate` cannot use up the whole budget.
+//! A route cap is counted per client IP and route, in the same fixed window,
+//! on top of the global per-client limit.
 
 use std::{
+    collections::HashMap,
     net::SocketAddr,
     sync::Arc,
     time::{Duration, Instant},
@@ -14,7 +20,7 @@ use std::{
 
 use axum::{
     body::Body,
-    extract::State,
+    extract::{MatchedPath, State},
     http::{HeaderValue, Request, StatusCode},
     middleware::Next,
     response::{IntoResponse, Json, Response},
@@ -63,10 +69,32 @@ struct BucketEntry {
     window_start: Instant,
 }
 
+/// Parses one `ROUTE_RATE_LIMITS` entry, `<route>=<max_requests>` (Issue
+/// #1725). `<route>` is the route as registered, e.g. `/simulate` or
+/// `/routes/:name`, and `<max_requests>` must be greater than 0.
+pub fn parse_route_rate_limit(entry: &str) -> anyhow::Result<(String, u32)> {
+    let (route, max) = entry.trim().split_once('=').ok_or_else(|| {
+        anyhow::anyhow!("route rate limit {entry:?} must be <route>=<max_requests>")
+    })?;
+    let route = route.trim();
+    if !route.starts_with('/') {
+        anyhow::bail!("route rate limit {entry:?}: route must start with '/'");
+    }
+    let max: u32 = max.trim().parse().map_err(|_| {
+        anyhow::anyhow!("route rate limit {entry:?}: max_requests must be a number")
+    })?;
+    if max == 0 {
+        anyhow::bail!("route rate limit {entry:?}: max_requests must be greater than 0");
+    }
+    Ok((route.to_string(), max))
+}
+
 #[derive(Clone, Debug)]
 pub struct RateLimiter {
     config: RateLimitConfig,
     buckets: Arc<DashMap<String, BucketEntry>>,
+    /// Per-route caps (Issue #1725), keyed by the route as registered.
+    route_limits: Arc<HashMap<String, u32>>,
 }
 
 impl RateLimiter {
@@ -74,7 +102,20 @@ impl RateLimiter {
         Self {
             config,
             buckets: Arc::new(DashMap::new()),
+            route_limits: Arc::new(HashMap::new()),
         }
+    }
+
+    /// Caps `route` at `max_requests` per client per window, in addition to
+    /// the global limit (Issue #1725).
+    pub fn with_route_limit(mut self, route: impl Into<String>, max_requests: u32) -> Self {
+        Arc::make_mut(&mut self.route_limits).insert(route.into(), max_requests);
+        self
+    }
+
+    /// The cap configured for `route`, if any.
+    pub fn route_limit(&self, route: &str) -> Option<u32> {
+        self.route_limits.get(route).copied()
     }
 
     pub fn max_requests(&self) -> u32 {
@@ -82,6 +123,12 @@ impl RateLimiter {
     }
 
     pub fn check_and_remaining(&self, key: &str) -> (bool, u32) {
+        self.check_with_limit(key, self.config.max_requests)
+    }
+
+    /// Counts one request against `key`'s bucket and reports whether it is
+    /// within `max_requests` for the current window, and how many remain.
+    pub fn check_with_limit(&self, key: &str, max_requests: u32) -> (bool, u32) {
         let now = Instant::now();
         let mut entry = self.buckets.entry(key.to_string()).or_insert(BucketEntry {
             count: 0,
@@ -94,11 +141,8 @@ impl RateLimiter {
         }
 
         entry.count += 1;
-        let allowed = entry.count <= self.config.max_requests;
-        (
-            allowed,
-            self.config.max_requests.saturating_sub(entry.count),
-        )
+        let allowed = entry.count <= max_requests;
+        (allowed, max_requests.saturating_sub(entry.count))
     }
 
     pub fn retry_after_secs(&self, key: &str) -> u64 {
@@ -146,10 +190,26 @@ pub async fn rate_limit_middleware(
         .map(|connect_info| connect_info.0)
         .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 0)));
 
-    let key = remote_addr.ip().to_string();
+    let mut key = remote_addr.ip().to_string();
 
     let limiter = &state.rate_limiter;
-    let (allowed, remaining) = limiter.check_and_remaining(&key);
+    let (mut allowed, mut remaining) = limiter.check_and_remaining(&key);
+    let mut limit = limiter.max_requests();
+
+    // Route cap (Issue #1725): a separate bucket per client and route. When it
+    // applies, its (tighter) numbers are the ones reported in the headers.
+    let route = req
+        .extensions()
+        .get::<MatchedPath>()
+        .map(|matched| matched.as_str().to_string())
+        .unwrap_or_else(|| req.uri().path().to_string());
+    if allowed {
+        if let Some(route_max) = limiter.route_limit(&route) {
+            key = format!("{key} {route}");
+            (allowed, remaining) = limiter.check_with_limit(&key, route_max);
+            limit = route_max;
+        }
+    }
 
     if allowed {
         let mut response = next.run(req).await;
@@ -157,7 +217,7 @@ pub async fn rate_limit_middleware(
 
         let _ = headers.insert(
             "x-rate-limit-limit",
-            HeaderValue::from_str(&limiter.max_requests().to_string()).unwrap(),
+            HeaderValue::from_str(&limit.to_string()).unwrap(),
         );
         let _ = headers.insert(
             "x-rate-limit-remaining",
@@ -181,7 +241,7 @@ pub async fn rate_limit_middleware(
                 ),
                 (
                     "x-rate-limit-limit",
-                    HeaderValue::from_str(&limiter.max_requests().to_string()).unwrap(),
+                    HeaderValue::from_str(&limit.to_string()).unwrap(),
                 ),
                 ("x-rate-limit-remaining", HeaderValue::from_static("0")),
                 (
@@ -233,6 +293,53 @@ mod tests {
         assert!(rl.check_and_remaining("192.168.1.1").0);
         assert!(rl.check_and_remaining("192.168.1.2").0);
         assert!(!rl.check_and_remaining("192.168.1.1").0);
+    }
+
+    #[test]
+    fn route_limit_is_counted_separately_from_the_global_limit() {
+        let rl = limiter(100, 60).with_route_limit("/simulate", 2);
+        assert_eq!(rl.route_limit("/simulate"), Some(2));
+        assert_eq!(rl.route_limit("/health"), None);
+
+        assert!(rl.check_with_limit("10.0.0.1 /simulate", 2).0);
+        assert!(rl.check_with_limit("10.0.0.1 /simulate", 2).0);
+        assert!(!rl.check_with_limit("10.0.0.1 /simulate", 2).0);
+        // Another client and the global bucket are unaffected.
+        assert!(rl.check_with_limit("10.0.0.2 /simulate", 2).0);
+        assert!(rl.check_and_remaining("10.0.0.1").0);
+    }
+
+    #[test]
+    fn check_with_limit_reports_remaining() {
+        let rl = limiter(100, 60);
+        assert_eq!(rl.check_with_limit("k", 3), (true, 2));
+        assert_eq!(rl.check_with_limit("k", 3), (true, 1));
+        assert_eq!(rl.check_with_limit("k", 3), (true, 0));
+        assert_eq!(rl.check_with_limit("k", 3), (false, 0));
+    }
+
+    #[test]
+    fn parses_route_rate_limits() {
+        assert_eq!(
+            parse_route_rate_limit("/simulate=10").unwrap(),
+            ("/simulate".to_string(), 10)
+        );
+        assert_eq!(
+            parse_route_rate_limit(" /routes/:name = 5 ").unwrap(),
+            ("/routes/:name".to_string(), 5)
+        );
+        for bad in [
+            "/simulate",
+            "simulate=10",
+            "/simulate=0",
+            "/simulate=ten",
+            "=5",
+        ] {
+            assert!(
+                parse_route_rate_limit(bad).is_err(),
+                "{bad:?} must be rejected"
+            );
+        }
     }
 
     #[test]

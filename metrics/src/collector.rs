@@ -456,17 +456,41 @@ impl Collector {
     }
 }
 
-/// Encode a plain string as a base64 XDR `ScVal::String` argument.
+/// XDR discriminant of `ScValType::SCV_STRING`.
+const SCV_STRING: u32 = 14;
+
+/// Encode a plain string as a base64 XDR `ScVal::String` argument, the form
+/// `get_route(name)` and `get_circuit_breaker_state(route)` take.
 ///
-/// This is a placeholder — a real implementation would use the `stellar-xdr`
-/// crate to produce the correct XDR encoding.
+/// The XDR is the `SCV_STRING` discriminant, then the string as an XDR opaque:
+/// a big-endian `u32` byte length, the UTF-8 bytes, and zero padding to a
+/// multiple of four bytes.
 fn encode_string_arg(s: &str) -> String {
-    // Base64-encode the raw UTF-8 bytes as a minimal stand-in.
-    // Replace with proper ScVal XDR encoding in production.
-    use std::fmt::Write;
-    let mut out = String::new();
-    for b in s.as_bytes() {
-        write!(out, "{b:02x}").ok();
+    let bytes = s.as_bytes();
+    let mut xdr = Vec::with_capacity(8 + bytes.len() + 3);
+    xdr.extend_from_slice(&SCV_STRING.to_be_bytes());
+    xdr.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+    xdr.extend_from_slice(bytes);
+    xdr.resize(xdr.len() + (4 - bytes.len() % 4) % 4, 0);
+    base64_encode(&xdr)
+}
+
+/// Standard (RFC 4648) base64 with `=` padding.
+fn base64_encode(data: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let n = chunk
+            .iter()
+            .enumerate()
+            .fold(0u32, |acc, (i, &b)| acc | (u32::from(b) << (16 - 8 * i)));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(ALPHABET[((n >> (18 - 6 * i)) & 0x3f) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
     }
     out
 }
@@ -982,5 +1006,62 @@ mod tests {
             }]
         });
         assert_eq!(extract_circuit_breaker_state(&val), (true, u32::MAX));
+    }
+
+    /// Decode standard base64, for checking the encoder's output.
+    fn base64_decode(s: &str) -> Vec<u8> {
+        const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut bits = 0u32;
+        let mut count = 0;
+        let mut out = Vec::new();
+        for c in s.bytes().filter(|&c| c != b'=') {
+            let v = ALPHABET.iter().position(|&a| a == c).expect("valid base64") as u32;
+            bits = (bits << 6) | v;
+            count += 6;
+            if count >= 8 {
+                count -= 8;
+                out.push((bits >> count) as u8);
+                bits &= (1 << count) - 1;
+            }
+        }
+        out
+    }
+
+    /// Parse base64 XDR of an `ScVal::String` back into the string.
+    fn decode_string_arg(encoded: &str) -> String {
+        let xdr = base64_decode(encoded);
+        assert_eq!(xdr.len() % 4, 0, "XDR must be padded to 4 bytes");
+        assert_eq!(
+            u32::from_be_bytes(xdr[0..4].try_into().unwrap()),
+            SCV_STRING
+        );
+        let len = u32::from_be_bytes(xdr[4..8].try_into().unwrap()) as usize;
+        assert!(
+            xdr[8 + len..].iter().all(|&b| b == 0),
+            "padding must be zero"
+        );
+        String::from_utf8(xdr[8..8 + len].to_vec()).unwrap()
+    }
+
+    #[test]
+    fn encode_string_arg_produces_base64_scval_string_xdr() {
+        // Reference values from an independent XDR encoder.
+        assert_eq!(encode_string_arg("router"), "AAAADgAAAAZyb3V0ZXIAAA==");
+        assert_eq!(encode_string_arg("abcd"), "AAAADgAAAARhYmNk");
+        assert_eq!(encode_string_arg(""), "AAAADgAAAAA=");
+    }
+
+    #[test]
+    fn encode_string_arg_round_trips_route_names() {
+        for name in [
+            "router",
+            "swap/v2",
+            "",
+            "abcd",
+            "h\u{e9}llo",
+            "a-much-longer-route-name",
+        ] {
+            assert_eq!(decode_string_arg(&encode_string_arg(name)), name);
+        }
     }
 }
