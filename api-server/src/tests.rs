@@ -1792,3 +1792,50 @@ async fn test_route_group_with_root_prefix_is_merged() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
 }
+
+// ── Issue #1734: the custom 404 handler must answer unmatched routes ─────────
+
+#[tokio::test]
+async fn test_custom_not_found_handler_answers_unmatched_route() {
+    let app = Router::new()
+        .route("/health", get(|| async { "ok" }))
+        .nest(
+            "/api",
+            Router::new().route("/users", get(|| async { "users" })),
+        )
+        .fallback(crate::handlers::not_found);
+
+    // A top-level miss and a miss under a nested prefix both reach it.
+    for path in ["/does-not-exist", "/api/does-not-exist"] {
+        let resp = app
+            .clone()
+            .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{path}");
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"]["code"], json!("NOT_FOUND"), "{path}");
+    }
+}
+
+#[tokio::test]
+async fn test_production_router_uses_custom_not_found_handler() {
+    let resp = test_app()
+        .oneshot(
+            Request::builder()
+                .uri("/no-such-endpoint")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["error"]["code"], json!("NOT_FOUND"));
+}

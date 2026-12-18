@@ -217,7 +217,10 @@ pub(crate) fn build_app(state: AppState, cors_origins: &[String]) -> Router {
         .route("/routes/:name", get(get_route_decoded))
         .route("/ws", get(websocket::ws_handler))
         .route("/openapi.json", get(openapi_json))
-        .merge(docs);
+        .merge(docs)
+        // Issue #1734: unmatched requests get the custom 404 handler instead
+        // of axum's empty default 404.
+        .fallback(handlers::not_found);
 
     // When case-insensitive route matching is enabled, normalize the request
     // path to lowercase before routing so that e.g. `/Users` matches `/users`.

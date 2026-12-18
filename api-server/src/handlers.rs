@@ -430,6 +430,21 @@ fn normalize_route_name(name: &str) -> String {
         .join("/")
 }
 
+/// Custom 404 handler, registered as the router fallback (Issue #1734).
+///
+/// Every request that matches no route, including paths under a nested
+/// group, gets a structured `NOT_FOUND` error body instead of axum's empty
+/// default 404.
+pub async fn not_found() -> impl IntoResponse {
+    (
+        StatusCode::NOT_FOUND,
+        Json(ErrorResponse::new(
+            ErrorCode::NotFound,
+            "No route matches the request path",
+        )),
+    )
+}
+
 /// Handles CORS preflight (`OPTIONS`) requests for API routes.
 ///
 /// Returns the appropriate CORS headers so browsers can complete preflight
