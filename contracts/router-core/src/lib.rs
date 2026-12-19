@@ -2193,8 +2193,9 @@ impl RouterCore {
 
     /// Select the best route from a list of candidates.
     ///
-    /// Evaluates each candidate route using a composite score:
-    /// `liquidity_score + reliability_score - fee_bps / 10`
+    /// Evaluates each candidate route using the configured composite score:
+    /// `liquidity_weight * liquidity_score + reliability_weight * reliability_score
+    /// - fee_bps / fee_divisor`. Defaults to `(1, 1, 10)` when no weights are set.
     ///
     /// Routes that are paused, expired, or have no score are skipped. Returns the name
     /// of the highest-scoring available route, or `fallback_name` if no
@@ -2230,6 +2231,7 @@ impl RouterCore {
 
         let mut best_name: Option<String> = None;
         let mut best_score: i64 = i64::MIN;
+        let weights = Self::scoring_weights_internal(&env);
 
         for name in candidates.iter() {
             // Skip paused or expired routes
@@ -2249,11 +2251,9 @@ impl RouterCore {
                     None => continue,
                 };
 
-            // Composite score: liquidity + reliability - fee_bps/10
-            let composite = (score.liquidity_score as i64)
-                .checked_add(score.reliability_score as i64)
-                .unwrap()
-                - (score.fee_bps as i64 / 10);
+            let composite = weights.liquidity_weight * (score.liquidity_score as i64)
+                + weights.reliability_weight * (score.reliability_score as i64)
+                - (score.fee_bps as i64 / weights.fee_divisor);
 
             if composite > best_score {
                 best_score = composite;
