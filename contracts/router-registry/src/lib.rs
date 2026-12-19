@@ -1370,6 +1370,18 @@ mod tests {
     }
 
     #[test]
+    fn test_old_admin_loses_access_after_transfer() {
+        let (env, admin, client) = setup();
+        let new_admin = Address::generate(&env);
+        client.transfer_admin(&admin, &new_admin);
+
+        let name = String::from_str(&env, "oracle");
+        let addr = Address::generate(&env);
+        let result = client.try_register(&admin, &name, &addr, &1);
+        assert_eq!(result, Err(Ok(RegistryError::Unauthorized)));
+    }
+
+    #[test]
     fn test_register_emits_event() {
         let (env, admin, client) = setup();
         let name = String::from_str(&env, "oracle");
