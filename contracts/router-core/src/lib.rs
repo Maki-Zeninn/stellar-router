@@ -266,25 +266,44 @@ pub struct RouterStats {
 
 // ── Errors ────────────────────────────────────────────────────────────────────
 
+/// Errors returned by the router-core contract. Each function's `# Errors`
+/// section lists the variants it can return and when.
 #[contracterror]
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub enum RouterError {
+    /// `initialize` was called but the contract already has an admin set.
     AlreadyInitialized = 1,
+    /// An entry point that needs the stored admin was called before `initialize`.
     NotInitialized = 2,
+    /// `caller` is not the stored admin.
     Unauthorized = 3,
+    /// No route (or alias) is registered under the requested name.
     RouteNotFound = 4,
+    /// The route, or a route it depends on, is paused.
     RoutePaused = 5,
+    /// The whole router is paused with `set_paused`.
     RouterPaused = 6,
+    /// A route or alias with this name is already registered.
     RouteAlreadyExists = 7,
+    /// The route name fails validation, or a route cap of zero was requested.
     InvalidRouteName = 8,
+    /// Route metadata exceeds its size limits or has an empty or blank tag.
     InvalidMetadata = 9,
+    /// The dependency would create a cycle in the route dependency graph.
     CircularDependency = 10,
+    /// The route cannot be removed because other routes depend on it.
     RouteInUse = 11,
+    /// The address is the zero address.
     InvalidAddress = 12,
+    /// The route's TTL has lapsed; extend it before it expires.
     RouteExpired = 13,
+    /// A route score field is above `MAX_SCORE_VALUE`.
     InvalidScore = 14,
+    /// A route TTL or TTL extension of zero ledgers was requested.
     InvalidTtlExtension = 15,
+    /// Dependency resolution went deeper than `MAX_RECURSION_DEPTH`.
     RecursionLimitExceeded = 16,
+    /// Registering the route would exceed the configured maximum number of routes.
     TooManyRoutes = 17,
     /// `fee_divisor` must be positive (> 0) when configuring scoring weights.
     InvalidScoringWeights = 18,
@@ -1222,6 +1241,24 @@ impl RouterCore {
         );
 
         Ok(())
+    }
+
+    /// Get whether the router is globally paused.
+    ///
+    /// Read-only view of the flag set by [`Self::set_paused`]. An
+    /// uninitialized contract reads as not paused.
+    ///
+    /// # Arguments
+    /// * `env` - The Soroban environment.
+    ///
+    /// # Returns
+    /// `true` while the router is paused, `false` otherwise.
+    pub fn is_paused(env: Env) -> bool {
+        router_common::extend_instance_ttl(&env, INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
+        env.storage()
+            .instance()
+            .get(&DataKey::Paused)
+            .unwrap_or(false)
     }
 
     /// Get a route entry by name.
@@ -3690,6 +3727,18 @@ mod tests {
         );
         client.set_paused(&admin, &false);
         assert_eq!(client.resolve(&name), addr);
+    }
+
+    #[test]
+    fn test_is_paused_reflects_set_paused() {
+        let (_env, admin, client) = setup();
+        assert!(!client.is_paused());
+
+        client.set_paused(&admin, &true);
+        assert!(client.is_paused());
+
+        client.set_paused(&admin, &false);
+        assert!(!client.is_paused());
     }
 
     #[test]
