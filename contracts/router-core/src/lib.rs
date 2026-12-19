@@ -3653,6 +3653,55 @@ mod tests {
     }
 
     #[test]
+    fn test_register_route_fails_once_max_routes_reached() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register_contract(None, RouterCore);
+        let client = RouterCoreClient::new(&env, &contract_id);
+        let admin = Address::generate(&env);
+        client.initialize(&admin, &Some(1));
+
+        client.register_route(
+            &admin,
+            &String::from_str(&env, "a"),
+            &Address::generate(&env),
+            &None,
+        );
+        let result = client.try_register_route(
+            &admin,
+            &String::from_str(&env, "b"),
+            &Address::generate(&env),
+            &None,
+        );
+        assert_eq!(result, Err(Ok(RouterError::TooManyRoutes)));
+    }
+
+    #[test]
+    fn test_set_max_routes_updates_get_max_routes() {
+        let (_env, admin, client) = setup();
+        assert_eq!(client.get_max_routes(), 1_000);
+        client.set_max_routes(&admin, &5);
+        assert_eq!(client.get_max_routes(), 5);
+    }
+
+    #[test]
+    fn test_set_max_routes_rejects_zero() {
+        let (_env, admin, client) = setup();
+        let result = client.try_set_max_routes(&admin, &0);
+        assert_eq!(result, Err(Ok(RouterError::InvalidRouteName)));
+        assert_eq!(client.get_max_routes(), 1_000);
+    }
+
+    #[test]
+    fn test_set_max_routes_rejects_unauthorized_caller() {
+        let (env, _admin, client) = setup();
+        let unauthorized = Address::generate(&env);
+        let result = client.try_set_max_routes(&unauthorized, &5);
+        assert_eq!(result, Err(Ok(RouterError::Unauthorized)));
+        assert_eq!(client.get_max_routes(), 1_000);
+    }
+
+    #[test]
     fn test_update_route_while_paused_succeeds() {
         let (env, admin, client) = setup();
         let name = String::from_str(&env, "oracle");
