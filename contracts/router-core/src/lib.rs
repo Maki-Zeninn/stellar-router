@@ -4639,6 +4639,81 @@ mod tests {
     }
 
     #[test]
+    fn test_scoring_weights_default_to_documented_values() {
+        let (_env, _admin, client) = setup();
+        assert_eq!(client.get_scoring_weights(), DEFAULT_SCORING_WEIGHTS);
+    }
+
+    #[test]
+    fn test_scoring_weights_reject_invalid_values() {
+        let (_env, admin, client) = setup();
+        for weights in [
+            ScoringWeights {
+                liquidity_weight: 1,
+                reliability_weight: 1,
+                fee_divisor: 0,
+            },
+            ScoringWeights {
+                liquidity_weight: -1,
+                reliability_weight: 1,
+                fee_divisor: 10,
+            },
+            ScoringWeights {
+                liquidity_weight: 1,
+                reliability_weight: -1,
+                fee_divisor: 10,
+            },
+        ] {
+            assert_eq!(
+                client.try_set_scoring_weights(&admin, &weights),
+                Err(Ok(RouterError::InvalidScoringWeights))
+            );
+        }
+    }
+
+    #[test]
+    fn test_scoring_weights_change_cached_route_selection() {
+        let (env, admin, client) = setup();
+        let route_a = String::from_str(&env, "route-a");
+        let route_b = String::from_str(&env, "route-b");
+        let addr_a = Address::generate(&env);
+        let addr_b = Address::generate(&env);
+        client.register_route(&admin, &route_a, &addr_a, &None);
+        client.register_route(&admin, &route_b, &addr_b, &None);
+        client.set_route_score(
+            &admin,
+            &route_a,
+            &RouteScore {
+                liquidity_score: 100,
+                fee_bps: 0,
+                reliability_score: 0,
+            },
+        );
+        client.set_route_score(
+            &admin,
+            &route_b,
+            &RouteScore {
+                liquidity_score: 0,
+                fee_bps: 0,
+                reliability_score: 100,
+            },
+        );
+
+        assert_eq!(client.get_scoring_weights(), DEFAULT_SCORING_WEIGHTS);
+        assert_eq!(client.resolve(&route_a), addr_a);
+
+        let custom_weights = ScoringWeights {
+            liquidity_weight: 1,
+            reliability_weight: 2,
+            fee_divisor: 10,
+        };
+        client.set_scoring_weights(&admin, &custom_weights);
+
+        assert_eq!(client.get_scoring_weights(), custom_weights);
+        assert_eq!(client.resolve(&route_a), addr_b);
+    }
+
+    #[test]
     fn test_scoring_weights_reject_values_above_maximum() {
         let (env, admin, client) = setup();
         let too_large = ScoringWeights {
