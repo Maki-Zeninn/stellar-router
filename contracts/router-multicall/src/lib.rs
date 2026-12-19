@@ -782,6 +782,24 @@ mod tests {
     }
 
     #[test]
+    fn test_max_batch_size_not_initialized_fails() {
+        let env = Env::default();
+        let contract_id = env.register_contract(None, RouterMulticall);
+        let client = RouterMulticallClient::new(&env, &contract_id);
+
+        assert_eq!(client.try_max_batch_size(), Err(Ok(MulticallError::NotInitialized)));
+    }
+
+    #[test]
+    fn test_admin_not_initialized_fails() {
+        let env = Env::default();
+        let contract_id = env.register_contract(None, RouterMulticall);
+        let client = RouterMulticallClient::new(&env, &contract_id);
+
+        assert_eq!(client.try_admin(), Err(Ok(MulticallError::NotInitialized)));
+    }
+
+    #[test]
     fn test_double_initialize_fails() {
         let (_env, admin, client) = setup();
         let result = client.try_initialize(&admin, &10);
