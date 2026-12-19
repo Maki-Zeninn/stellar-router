@@ -50,16 +50,27 @@ pub enum DataKey {
 #[contracterror]
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub enum AccessError {
+    /// `initialize` was called but a super-admin is already stored.
     AlreadyInitialized = 1,
+    /// A privileged action was attempted before `initialize` was called.
     NotInitialized = 2,
+    /// The caller is neither the super-admin nor the role's admin.
     Unauthorized = 3,
+    /// The address already has the requested role.
     AlreadyHasRole = 4,
+    /// The requested role does not exist.
     RoleNotFound = 5,
+    /// The target address is blacklisted and cannot receive or use the role.
     Blacklisted = 6,
+    /// An attempt was made to blacklist the super-admin.
     CannotBlacklistAdmin = 7,
+    /// The destination address already has the role being transferred.
     DestinationAlreadyHasRole = 8,
+    /// Adding the parent would create a cycle in the role hierarchy.
     HierarchyCycle = 9,
+    /// A role grant expiry is earlier than the current ledger timestamp.
     InvalidExpiry = 10,
+    /// The role hierarchy exceeds the maximum supported depth.
     HierarchyTooDeep = 11,
     /// The system has reached its `MaxRoles` cap; no new role names may be introduced.
     MaxRolesExceeded = 12,
