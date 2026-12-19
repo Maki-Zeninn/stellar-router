@@ -1206,6 +1206,33 @@ mod tests {
         assert_eq!(client.get_batch_results(&0u64).len(), 0);
     }
 
+    /// Issue #1033: stored batch results stay bounded while the newest results remain available.
+    #[test]
+    fn test_pruning_removes_oldest_batch_results() {
+        let (env, admin, client) = setup();
+        client.set_max_batch_size(&admin, &1);
+        let mock_id = env.register_contract(None, MockContract);
+        let caller = Address::generate(&env);
+
+        let mut calls = Vec::new(&env);
+        calls.push_back(CallDescriptor {
+            target: mock_id,
+            function: Symbol::new(&env, "success"),
+            required: false,
+            instruction_budget: None,
+            args: Vec::new(&env),
+        });
+
+        for _ in 0..=MAX_STORED_BATCHES {
+            client.execute_batch(&caller, &calls, &false, &true, &false, &None);
+        }
+
+        assert!(client.get_batch_result(&0u64, &0u32).is_none());
+        assert!(client
+            .get_batch_result(&MAX_STORED_BATCHES, &0u32)
+            .is_some());
+    }
+
     #[test]
     fn test_get_batch_result_not_stored() {
         let (env, _admin, client) = setup();
