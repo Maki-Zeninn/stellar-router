@@ -2042,6 +2042,42 @@ mod tests {
     }
 
     #[test]
+    fn test_args_too_large_fails() {
+        let (env, _admin, client) = setup();
+        let mock_id = env.register_contract(None, MockContract);
+        let caller = Address::generate(&env);
+
+        let mut args = Vec::new(&env);
+        for i in 0..21u32 {
+            args.push_back(i.into_val(&env));
+        }
+
+        let mut calls = Vec::new(&env);
+        calls.push_back(CallDescriptor {
+            target: mock_id.clone(),
+            function: Symbol::new(&env, "success"),
+            required: true,
+            instruction_budget: None,
+            args,
+        });
+
+        let result = client.try_execute_batch(&caller, &calls, &false, &false, &false, &None);
+        assert_eq!(result, Err(Ok(MulticallError::ArgsTooLarge)));
+
+        // Reentrancy guard must be cleared — a subsequent valid call should succeed.
+        let mut ok_calls = Vec::new(&env);
+        ok_calls.push_back(CallDescriptor {
+            target: mock_id,
+            function: Symbol::new(&env, "success"),
+            required: true,
+            instruction_budget: None,
+            args: Vec::new(&env),
+        });
+        let second = client.try_execute_batch(&caller, &ok_calls, &false, &false, &false, &None);
+        assert!(second.is_ok());
+    }
+
+    #[test]
     fn test_max_total_gas_exceeded_aborts_before_execution() {
         let (env, _admin, client) = setup();
         let mock_id = env.register_contract(None, MockContract);
