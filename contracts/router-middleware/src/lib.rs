@@ -3828,6 +3828,49 @@ mod tests {
         assert!(found, "guard_reset event must be emitted");
     }
 
+    /// reset_rate_limit clears a caller's RateLimitState so the next call
+    /// starts a fresh window instead of continuing to count against the
+    /// limit it was about to exceed.
+    #[test]
+    fn test_reset_rate_limit_clears_caller_state() {
+        let (env, admin, client) = setup();
+        let route = String::from_str(&env, "oracle/get_price");
+        // max 2 calls per 60s window
+        client.configure_route(&admin, &route, &2, &60, &true, &0, &0, &0, &0);
+
+        let caller = Address::generate(&env);
+        client.pre_call(&caller, &route);
+        client.pre_call(&caller, &route);
+        // Third call in the same window is rejected: the caller is now rate-limited.
+        assert_eq!(
+            client.try_pre_call(&caller, &route),
+            Err(Ok(MiddlewareError::RateLimitExceeded))
+        );
+
+        client.reset_rate_limit(&admin, &route, &caller);
+
+        // The entry is gone entirely, not just zeroed.
+        assert!(client.get_rate_limit_state(&route, &caller).is_none());
+
+        // A fresh window starts: the caller can make calls again without
+        // immediately tripping the limit it had just hit.
+        assert!(client.try_pre_call(&caller, &route).is_ok());
+        let state = client.get_rate_limit_state(&route, &caller).unwrap();
+        assert_eq!(state.calls_in_window, 1);
+    }
+
+    /// reset_rate_limit is admin-only; an unauthorized caller must receive Unauthorized.
+    #[test]
+    fn test_reset_rate_limit_unauthorized_fails() {
+        let (env, _admin, client) = setup();
+        let route = String::from_str(&env, "oracle/get_price");
+        let attacker = Address::generate(&env);
+        let target_caller = Address::generate(&env);
+
+        let result = client.try_reset_rate_limit(&attacker, &route, &target_caller);
+        assert_eq!(result, Err(Ok(MiddlewareError::Unauthorized)));
+    }
+
     /// Issue #1636: rate-limit state is per route; exhausting one route's
     /// limit must not affect calls on a different route.
     #[test]
