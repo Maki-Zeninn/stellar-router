@@ -1630,6 +1630,24 @@ mod tests {
         assert_eq!(result, Err(Ok(MiddlewareError::MiddlewareDisabled)));
     }
 
+    // ── Issue #987: initialize()'s AlreadyInitialized error path had no
+    // test coverage — every test used setup(), which initializes exactly
+    // once, so a second call was never actually exercised ─────────────────
+
+    #[test]
+    fn test_initialize_twice_returns_already_initialized() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register_contract(None, RouterMiddleware);
+        let client = RouterMiddlewareClient::new(&env, &contract_id);
+        let admin = Address::generate(&env);
+        client.initialize(&admin);
+
+        let other = Address::generate(&env);
+        let result = client.try_initialize(&other);
+        assert_eq!(result, Err(Ok(MiddlewareError::AlreadyInitialized)));
+    }
+
     #[test]
     fn test_unauthorized_configure_fails() {
         let (env, _admin, client) = setup();
@@ -1637,6 +1655,27 @@ mod tests {
         let route = String::from_str(&env, "oracle/get_price");
         let result = client.try_configure_route(&attacker, &route, &10, &60, &true, &0, &0, &0, &0);
         assert_eq!(result, Err(Ok(MiddlewareError::Unauthorized)));
+    }
+
+    // ── Issue #985: configure_route's InvalidConfig branches had no direct
+    // test coverage (only the per-caller override path was tested) ──────────
+
+    #[test]
+    fn test_configure_route_zero_window_with_max_calls_fails() {
+        let (env, admin, client) = setup();
+        let route = String::from_str(&env, "oracle/get_price");
+        let result = client.try_configure_route(&admin, &route, &5, &0, &true, &0, &0, &0, &0);
+        assert_eq!(result, Err(Ok(MiddlewareError::InvalidConfig)));
+    }
+
+    #[test]
+    fn test_configure_route_log_retention_over_cap_fails() {
+        let (env, admin, client) = setup();
+        let route = String::from_str(&env, "oracle/get_price");
+        let over_cap = RouterMiddleware::MAX_LOG_RETENTION + 1;
+        let result =
+            client.try_configure_route(&admin, &route, &5, &60, &true, &0, &0, &over_cap, &0);
+        assert_eq!(result, Err(Ok(MiddlewareError::InvalidConfig)));
     }
 
     #[test]

@@ -165,12 +165,22 @@ pub struct TransactionStatusEvent {
     pub message: Option<String>,
 }
 
+/// Lifecycle state of a transaction being simulated/tracked, broadcast to
+/// WebSocket subscribers via [`TransactionStatusEvent`].
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
 #[serde(rename_all = "UPPERCASE")]
 pub enum TransactionStatus {
+    /// A simulation for this `tx_id` has started; no result yet.
     Pending,
+    /// Reserved for a transaction that has been submitted to the network.
+    /// Not currently emitted by the simulate flow (which only ever moves
+    /// from `Pending` to `Confirmed` or `Failed`).
     Submitted,
+    /// The RPC simulation completed and indicates the transaction would
+    /// succeed.
     Confirmed,
+    /// Either the RPC simulation call itself errored, or it completed and
+    /// indicates the transaction would fail.
     Failed,
 }
 
