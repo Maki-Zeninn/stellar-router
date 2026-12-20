@@ -310,6 +310,35 @@ impl RouterRegistry {
     }
 
     /// Register multiple contract entries in one call.
+    ///
+    /// Each entry is validated against both existing storage and the other
+    /// entries earlier in this same batch (to catch two entries in one call
+    /// sharing a `(name, version)`, or a non-ascending version for the same
+    /// `name` within the batch) before being written.
+    ///
+    /// # Arguments
+    /// * `env` - The Soroban environment.
+    /// * `caller` - The address initiating the call; must be the admin.
+    /// * `entries` - The contract entries to register, up to `MAX_BULK_BATCH_SIZE`.
+    /// * `fail_fast` - If `true`, validation stops at the first invalid entry:
+    ///   the returned [`router_common::BatchResult`] contains exactly one
+    ///   failure (for that entry) and no successes, and nothing after it in
+    ///   the batch — valid or not — is written or recorded. If `false`, every
+    ///   entry is validated and (if valid) registered independently; the
+    ///   result contains one success-or-failure entry per input index,
+    ///   regardless of how many earlier entries failed.
+    ///
+    /// # Returns
+    /// A [`router_common::BatchResult`] with one [`router_common::BatchSuccess`]
+    /// or [`router_common::BatchFailure`] per processed entry, indexed by the
+    /// entry's position in `entries`. The call itself still returns `Ok` even
+    /// when individual entries fail — per-entry failures are reported inside
+    /// the `BatchResult`, not via the outer `Result`.
+    ///
+    /// # Errors
+    /// * [`RegistryError::Unauthorized`] — if `caller` is not the admin.
+    /// * [`RegistryError::BatchTooLarge`] — if `entries.len()` exceeds `MAX_BULK_BATCH_SIZE`.
+    /// * [`RegistryError::NotInitialized`] — if the contract has not been initialized.
     pub fn bulk_register(
         env: Env,
         caller: Address,
@@ -706,12 +735,6 @@ impl RouterRegistry {
     /// # Returns
     /// The [`Address`] of the current admin.
     ///
-    /// # Panics
-    /// * Panics if the contract has not been initialized.
-    ///
-    /// Note: This is a breaking change from the previous Result-based API.
-    /// Calling admin() on an uninitialized contract is considered a programming error
-    /// rather than a runtime condition, consistent with how similar getters work.
     /// # Errors
     /// * [`RegistryError::NotInitialized`] — if the contract has not been initialized.
     pub fn admin(env: Env) -> Result<Address, RegistryError> {

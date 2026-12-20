@@ -626,4 +626,36 @@ mod tests {
             Some(Vec::<String>::new())
         );
     }
+
+    #[test]
+    fn base64_decode_full_groups_no_padding() {
+        // "TWFuTWFu" = "Man" encoded twice back-to-back (8 chars, two full
+        // 4-byte groups through the main loop, no padding remainder).
+        assert_eq!(base64_decode("TWFuTWFu"), Some(b"ManMan".to_vec()));
+    }
+
+    #[test]
+    fn base64_decode_two_char_padding_remainder() {
+        // "TQ==" is the canonical encoding of the single byte 'M' (0x4D):
+        // trim_end_matches('=') leaves "TQ" (2 chars), hitting the 2-leftover
+        // remainder branch, which must decode exactly one byte.
+        assert_eq!(base64_decode("TQ=="), Some(vec![b'M']));
+    }
+
+    #[test]
+    fn base64_decode_three_char_padding_remainder() {
+        // "TWE=" is the canonical encoding of "Ma": trim_end_matches('=')
+        // leaves "TWE" (3 chars), hitting the 3-leftover remainder branch,
+        // which must decode exactly two bytes.
+        assert_eq!(base64_decode("TWE="), Some(b"Ma".to_vec()));
+    }
+
+    #[test]
+    fn base64_decode_rejects_invalid_character() {
+        // '!' (ASCII 33) is in range for the 128-entry lookup table but was
+        // never assigned a value, so it stays at the table's 255 sentinel —
+        // the main loop's b0/b1/b2/b3 == 255 check must reject the whole
+        // input rather than silently decoding garbage.
+        assert_eq!(base64_decode("TW!u"), None);
+    }
 }
