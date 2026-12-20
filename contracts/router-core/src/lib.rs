@@ -67,6 +67,7 @@
 //! - `admin_transferred` — Admin transferred (old_admin, new_admin)
 
 pub mod scoring;
+pub mod groups;
 
 use soroban_sdk::{
     contract, contracterror, contractimpl, contracttype, Address, BytesN, Env, Map, String, Symbol, Vec,
