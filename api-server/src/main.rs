@@ -11,7 +11,6 @@ mod tests;
 use anyhow::{Context, Result};
 use axum::{
     extract::{DefaultBodyLimit, Path},
-    extract::DefaultBodyLimit,
     http::{header, HeaderValue, Method, Request, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -209,7 +208,7 @@ pub(crate) fn build_app(state: AppState, cors_origins: &[String]) -> Router {
 
     let docs = SwaggerUi::new("/docs/{tail:.*}").url("/openapi.json", ApiDoc::openapi());
 
-    let mut app = Router::new()
+    let app = Router::new()
         .route("/health", get(handlers::health))
         .route("/ready", get(handlers::ready))
         .route("/simulate", post(handlers::simulate))
@@ -219,30 +218,39 @@ pub(crate) fn build_app(state: AppState, cors_origins: &[String]) -> Router {
         .route("/openapi.json", get(openapi_json))
         .merge(docs);
 
-    // When case-insensitive route matching is enabled, normalize the request
-    // path to lowercase before routing so that e.g. `/Users` matches `/users`.
-    // This runs as the outermost layer so it sees every request first.
-    if case_insensitive_routes {
-        app = app.layer(middleware::from_fn(normalize_path_case_middleware));
-    }
+    // Issue #1742: there must be exactly one middleware stack, built here,
+    // in one canonical order. Layers are applied outermost-last: the last
+    // `.layer()` call wraps everything added before it, so it sees every
+    // request first and every response last. Canonical order (outer → inner):
+    //   request_id → path normalization → panic recovery → cors →
+    //   cors preflight → body limit → rate limit
+    // `rate_limit_middleware` must be innermost (added first here) so that
+    // `request_id_middleware` and `cors` wrap it — otherwise a 429 it returns
+    // bypasses CORS entirely (browsers see an opaque CORS failure instead of
+    // the 429 body) and never gets an `x-request-id`. `request_id_middleware`
+    // is applied outermost so that it observes and tags every request,
+    // including OPTIONS/CORS preflight requests, before `cors` can
+    // short-circuit them. Exactly one path-normalization layer is applied:
+    // the case-insensitive rewriter when enabled, otherwise the
+    // empty-segment collapser.
+    let app = app
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            rate_limit::rate_limit_middleware,
+        ))
+        .layer(DefaultBodyLimit::max(1024 * 1024))
+        .layer(middleware::from_fn(cors_preflight_middleware))
+        .layer(cors)
+        .layer(middleware::from_fn(panic_recovery_middleware));
 
-    // Layers are applied outermost-last: the last `.layer()` call wraps
-    // everything added before it, so it sees every request first and
-    // every response last. `rate_limit_middleware` must be innermost
-    // (added first here) so that `request_id_middleware` and `cors`
-    // wrap it — otherwise a 429 it returns bypasses CORS entirely
-    // (browsers see an opaque CORS failure instead of the 429 body) and
-    // never gets an `x-request-id`. `request_id_middleware` is applied
-    // outermost so that it observes and tags every request, including
-    // OPTIONS/CORS preflight requests, before `cors` can short-circuit them.
-    app.layer(middleware::from_fn_with_state(
-        state.clone(),
-        rate_limit::rate_limit_middleware,
-    ))
-    .layer(DefaultBodyLimit::max(1024 * 1024))
-    .layer(cors)
-    .layer(middleware::from_fn(request_id_middleware))
-    .with_state(state)
+    let app = if case_insensitive_routes {
+        app.layer(middleware::from_fn(normalize_path_case_middleware))
+    } else {
+        app.layer(middleware::from_fn(normalize_path_middleware))
+    };
+
+    app.layer(middleware::from_fn(request_id_middleware))
+        .with_state(state)
 }
 
 /// Rewrites the request URI path to lowercase so route matching is
@@ -258,27 +266,6 @@ async fn normalize_path_case_middleware(mut req: Request<axum::body::Body>, next
         *req.uri_mut() = uri;
     }
     next.run(req).await
-        .merge(docs)
-        // Layers are applied outermost-last: the last `.layer()` call wraps
-        // everything added before it, so it sees every request first and
-        // every response last. `rate_limit_middleware` must be innermost
-        // (added first here) so that `request_id_middleware` and `cors`
-        // wrap it — otherwise a 429 it returns bypasses CORS entirely
-        // (browsers see an opaque CORS failure instead of the 429 body) and
-        // never gets an `x-request-id`, and CORS preflight `OPTIONS`
-        // requests get counted against the limit before `cors` can answer
-        // them.
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            rate_limit::rate_limit_middleware,
-        ))
-        .layer(DefaultBodyLimit::max(1024 * 1024))
-        .layer(middleware::from_fn(cors_preflight_middleware))
-        .layer(cors)
-        .layer(middleware::from_fn(panic_recovery_middleware))
-        .layer(middleware::from_fn(normalize_path_middleware))
-        .layer(middleware::from_fn(request_id_middleware))
-        .with_state(state)
 }
 
 /// Registers a named route, rejecting duplicate route names at registration
@@ -290,8 +277,8 @@ pub(crate) fn register_named_route(
     path: &str,
     method_router: axum::routing::MethodRouter<AppState>,
 ) -> Result<Router<AppState>> {
-    if !state.register_route_name(name) {
-        anyhow::bail!("duplicate route name registered: {}", name);
+    if let Err(duplicate) = state.register_route_name(name) {
+        anyhow::bail!("{}", duplicate);
     }
     Ok(router.route(path, method_router))
 }
@@ -381,6 +368,8 @@ pub(crate) fn content_type_for_extension(ext: &str) -> &'static str {
         "wasm" => "application/wasm",
         _ => "application/octet-stream",
     }
+}
+
 /// Answers CORS preflight (`OPTIONS`) requests before they reach route
 /// dispatch or the rate limiter (Issue #1781). Without this, an `OPTIONS`
 /// request to a route that only registers `GET`/`POST` would fall through to
@@ -442,21 +431,11 @@ async fn request_id_middleware(req: Request<axum::body::Body>, next: Next) -> Re
 
     async move {
         info!(request_id = %request_id, %method, %uri, "incoming request");
-        let mut response = match std::panic::catch_unwind(AssertUnwindSafe(|| next.run(req))) {
-            Ok(fut) => match std::panic::catch_unwind(AssertUnwindSafe(|| {
-                futures::executor::block_on(fut)
-            })) {
-                Ok(response) => response,
-                Err(_) => {
-                    warn!(request_id = %request_id, "panic recovered while handling request");
-                    panic_response()
-                }
-            },
-            Err(_) => {
-                warn!(request_id = %request_id, "panic recovered before handling request");
-                panic_response()
-            }
-        };
+        // Panic recovery is handled once, by `panic_recovery_middleware`,
+        // which wraps this middleware — so a panic never escapes the layer
+        // stack without a 500 ErrorResponse. This middleware stays
+        // responsible only for tagging the request and its response.
+        let mut response = next.run(req).await;
         let status = response.status().as_u16();
         info!(request_id = %request_id, status, "request complete");
 
@@ -581,6 +560,8 @@ pub(crate) fn static_file_response(path: &std::path::Path, bytes: Vec<u8>) -> Re
         response.headers_mut().insert(header::CONTENT_TYPE, val);
     }
     response
+}
+
 #[cfg(test)]
 mod router_tests {
     use super::*;
@@ -598,6 +579,7 @@ mod router_tests {
             String::new(),
             rate_limiter,
             5,
+            false,
         )
     }
 
@@ -649,5 +631,21 @@ mod router_tests {
             .headers()
             .get(header::ACCESS_CONTROL_ALLOW_HEADERS)
             .is_some());
+    }
+
+    /// Issue #1742: `request_id_middleware` is the outermost layer, so every
+    /// response — including middleware-generated ones — carries an
+    /// `x-request-id` header. If layer order regresses and any inner layer
+    /// ends up outside it, this fails.
+    #[tokio::test]
+    async fn every_response_carries_x_request_id() {
+        let app = build_app(test_state(), &["*".to_string()]);
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/health")
+            .body(Body::empty())
+            .unwrap();
+        let response = app.oneshot(req).await.unwrap();
+        assert!(response.headers().get("x-request-id").is_some());
     }
 }

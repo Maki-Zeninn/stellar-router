@@ -34,23 +34,6 @@ impl AppState {
         router_core_contract_id: String,
         rate_limiter: RateLimiter,
         rpc_timeout_secs: u64,
-    ) -> Self {
-        Self::new_with_case_insensitive_routes(
-            rpc_url,
-            execution_contract_id,
-            router_core_contract_id,
-            rate_limiter,
-            rpc_timeout_secs,
-            false,
-        )
-    }
-
-    pub fn new_with_case_insensitive_routes(
-        rpc_url: String,
-        execution_contract_id: String,
-        router_core_contract_id: String,
-        rate_limiter: RateLimiter,
-        rpc_timeout_secs: u64,
         case_insensitive_routes: bool,
     ) -> Self {
         let (tx_status_tx, _) = broadcast::channel(1000);
