@@ -2473,6 +2473,105 @@ mod tests {
         );
     }
 
+    /// get_route_rate_limit_stats returns None when the route has never had
+    /// a RouteCallState written for it (no pre_call has ever gone through
+    /// `rate_limit::rate_limit_state`'s write path), independent of the
+    /// configured-but-empty `rate_limits` map case also returning None.
+    #[test]
+    fn test_get_route_rate_limit_stats_returns_none_when_no_calls_recorded() {
+        let (_env, admin, client) = setup();
+        let route = String::from_str(&_env, "oracle/get_price");
+        client.configure_route(&admin, &route, &10, &60, &true, &0, &0, &0, &0);
+
+        assert_eq!(client.get_route_rate_limit_stats(&route), None);
+    }
+
+    /// With multiple callers whose windows all remain current, the aggregate
+    /// must sum every caller's calls and violations and report the earliest
+    /// real `window_start` among them — not just the first or last caller
+    /// iterated. Two callers start their windows at different timestamps to
+    /// make the "earliest" selection meaningful.
+    #[test]
+    fn test_get_route_rate_limit_stats_aggregates_multiple_current_callers() {
+        let (env, admin, client) = setup();
+        let route = String::from_str(&env, "oracle/get_price");
+        // 60 s window, 1 call max, Throttle so over-limit calls persist as violations.
+        client.configure_route(&admin, &route, &1, &60, &true, &0, &0, &0, &0);
+        client.set_rate_limit_strategy(&admin, &route, &RateLimitStrategy::Throttle);
+
+        let caller_a = Address::generate(&env);
+        let caller_b = Address::generate(&env);
+        let t0 = env.ledger().timestamp();
+
+        // caller_a starts its window at t0: 1 allowed call + 1 violation.
+        client.pre_call(&caller_a, &route);
+        client.pre_call(&caller_a, &route);
+
+        // caller_b starts its window later, at t0 + 10, with a single allowed call.
+        env.ledger().set_timestamp(t0 + 10);
+        client.pre_call(&caller_b, &route);
+
+        let stats = client.get_route_rate_limit_stats(&route).unwrap();
+        assert_eq!(
+            stats.total_calls_in_window, 2,
+            "1 in-window call from each caller"
+        );
+        assert_eq!(
+            stats.total_violations, 1,
+            "only caller_a's second call is a violation"
+        );
+        assert_eq!(
+            stats.window_start, t0,
+            "caller_a's window_start (t0) is earlier than caller_b's (t0 + 10)"
+        );
+    }
+
+    /// A caller whose window has elapsed contributes 0 calls to the aggregate
+    /// (traced in get_route_rate_limit_stats: elapsed callers are folded in as
+    /// `(0, now)`), but their previously recorded `total_violations` is still
+    /// summed unconditionally — the elapsed check only gates `calls_in_window`
+    /// and `window_start`, not `total_violations`. A still-current caller's
+    /// calls and window_start must still be reflected accurately.
+    #[test]
+    fn test_get_route_rate_limit_stats_excludes_elapsed_caller_calls_but_not_violations() {
+        let (env, admin, client) = setup();
+        let route = String::from_str(&env, "oracle/get_price");
+        // 60 s window, 1 call max, Throttle so over-limit calls persist as violations.
+        client.configure_route(&admin, &route, &1, &60, &true, &0, &0, &0, &0);
+        client.set_rate_limit_strategy(&admin, &route, &RateLimitStrategy::Throttle);
+
+        let caller_elapsed = Address::generate(&env);
+        let caller_current = Address::generate(&env);
+        let t0 = env.ledger().timestamp();
+
+        // caller_elapsed's window starts at t0: 1 allowed call + 1 violation.
+        client.pre_call(&caller_elapsed, &route);
+        client.pre_call(&caller_elapsed, &route);
+
+        // caller_current's window starts later, at t0 + 30, with 1 allowed call.
+        env.ledger().set_timestamp(t0 + 30);
+        client.pre_call(&caller_current, &route);
+
+        // Advance to t0 + 61: caller_elapsed's 60 s window (started at t0) has
+        // elapsed; caller_current's 60 s window (started at t0 + 30) has not.
+        env.ledger().set_timestamp(t0 + 61);
+
+        let stats = client.get_route_rate_limit_stats(&route).unwrap();
+        assert_eq!(
+            stats.total_calls_in_window, 1,
+            "caller_elapsed's call must not be counted; caller_current's 1 call still is"
+        );
+        assert_eq!(
+            stats.total_violations, 1,
+            "caller_elapsed's violation is still summed even though its window elapsed"
+        );
+        assert_eq!(
+            stats.window_start, t0 + 30,
+            "caller_elapsed folds in as `now` (t0 + 61) once elapsed, so caller_current's \
+             real window_start (t0 + 30) is the earliest"
+        );
+    }
+
     #[test]
     fn test_circuit_breaker_auto_recovers_after_window() {
         let (env, admin, client) = setup();
