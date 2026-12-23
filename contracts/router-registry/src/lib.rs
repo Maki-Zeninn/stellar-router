@@ -1072,6 +1072,12 @@ impl RouterRegistry {
     /// [`get_latest_with_constraint`](Self::get_latest_with_constraint).
     /// Any future change to "how we walk versions looking for a match" only
     /// needs to be made here.
+    ///
+    /// Performance invariant (issue #1001): the `matches` predicate must be
+    /// evaluated *before* the `DataKey::Entry` storage read below, so a
+    /// version the filter rules out costs no storage fetch at all — the
+    /// scan only pays for entries it actually intends to inspect for
+    /// deprecation. Do not reorder these two steps.
     fn latest_matching(
         env: &Env,
         name: &String,
