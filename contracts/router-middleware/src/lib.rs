@@ -487,15 +487,7 @@ impl RouterMiddleware {
                 .storage()
                 .instance()
                 .get(&DataKey::RouteCallState(route.clone()))
-                .unwrap_or(RouteCallState {
-                    rate_limits: Map::new(&env),
-                    circuit_breaker: CircuitBreakerState {
-                        failure_count: 0,
-                        opened_at: 0,
-                        is_open: false,
-                        is_half_open: false,
-                    },
-                });
+                .unwrap_or_else(|| circuit_breaker::default_route_call_state(&env));
 
             let now = env.ledger().timestamp();
             let last_prune: u64 = env
@@ -1299,15 +1291,7 @@ impl RouterMiddleware {
                 .storage()
                 .instance()
                 .get(&DataKey::RouteCallState(route.clone()))
-                .unwrap_or(RouteCallState {
-                    rate_limits: Map::new(&env),
-                    circuit_breaker: CircuitBreakerState {
-                        failure_count: 0,
-                        opened_at: 0,
-                        is_open: false,
-                        is_half_open: false,
-                    },
-                });
+                .unwrap_or_else(|| circuit_breaker::default_route_call_state(&env));
 
             let state: RateLimitState =
                 route_call_state
