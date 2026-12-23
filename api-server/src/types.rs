@@ -44,9 +44,24 @@ fn default_fee_bps() -> u32 {
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct RouteDetails {
+    /// The registered route name this simulation is for, matching the
+    /// `name` a route is registered under via router-core (see
+    /// `RouteEntry::name`, returned by `GET /routes` and `GET /routes/:name`).
     pub name: String,
+    /// Optional route configuration version the caller expects, intended to
+    /// let a client detect that a route's target contract has since been
+    /// redeployed/reconfigured.
+    /// Note: This field is currently unused and reserved for future use.
+    /// The simulate handler does not read or validate it against the
+    /// registered route.
     #[serde(default)]
     pub version: Option<u32>,
+    /// Optional list of output values (as strings) the caller expects the
+    /// simulated call to produce, intended as a client-provided assertion
+    /// for flagging an unexpected simulation result.
+    /// Note: This field is currently unused and reserved for future use.
+    /// The simulate handler does not compare it against the actual
+    /// simulation output.
     #[serde(default)]
     pub expected_outputs: Option<Vec<String>>,
 }

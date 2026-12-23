@@ -2229,6 +2229,50 @@ mod tests {
     }
 
     #[test]
+    fn test_get_route_config_matches_configured_route() {
+        let (env, admin, client) = setup();
+        let route = String::from_str(&env, "oracle/price");
+        client.configure_route(&admin, &route, &5, &60, &true, &3, &120, &50, &2);
+        let config = client.get_route_config(&route).unwrap();
+        assert_eq!(
+            config,
+            RouteConfig {
+                max_calls_per_window: 5,
+                window_seconds: 60,
+                enabled: true,
+                failure_threshold: 3,
+                recovery_window_seconds: 120,
+                log_retention: 50,
+                burst_allowance: 2,
+            }
+        );
+    }
+
+    #[test]
+    fn test_get_route_config_none_for_unconfigured_route() {
+        let (env, _admin, client) = setup();
+        let route = String::from_str(&env, "oracle/never_configured");
+        assert_eq!(client.get_route_config(&route), None);
+    }
+
+    #[test]
+    fn test_get_admin_before_initialize_is_not_initialized() {
+        // Issue #989: the real public contract method is `get_admin`, not
+        // `admin` — `admin` does not exist on this contract (the stale name
+        // predates the Issue #1328 get_-prefix rename). A fresh, never-
+        // initialized instance (deliberately not using setup(), which always
+        // calls initialize) must surface NotInitialized as an error rather
+        // than panicking or returning a default admin address.
+        let env = Env::default();
+        let contract_id = env.register_contract(None, RouterMiddleware);
+        let client = RouterMiddlewareClient::new(&env, &contract_id);
+        assert_eq!(
+            client.try_get_admin(),
+            Err(Ok(MiddlewareError::NotInitialized))
+        );
+    }
+
+    #[test]
     fn test_circuit_breaker_state_none_before_failures() {
         let (env, admin, client) = setup();
         let route = String::from_str(&env, "oracle/get_price");
