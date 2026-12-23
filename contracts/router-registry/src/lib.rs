@@ -641,6 +641,46 @@ impl RouterRegistry {
         Ok(())
     }
 
+    /// Deprecate multiple contract versions in a single call.
+    ///
+    /// Each entry is processed independently and records either a success or
+    /// a failure in the returned [`router_common::BatchResult`]. Individual
+    /// entry failures do not make the whole call fail. Processing stops after
+    /// the first failed entry when `fail_fast` is `true`; otherwise, all
+    /// entries are attempted. The batch may contain at most
+    /// `MAX_BULK_BATCH_SIZE` entries.
+    ///
+    /// Result indices are zero-based positions in `entries`. A successful
+    /// entry marks its contract version as deprecated and stores its optional
+    /// reason.
+    ///
+    /// # Arguments
+    /// * `env` - The Soroban environment.
+    /// * `caller` - The address initiating the call; must be the admin.
+    /// * `entries` - Tuples of `(name, version, reason)` identifying the
+    ///   contract versions to deprecate. `reason` is an optional
+    ///   human-readable deprecation reason stored for that version.
+    /// * `fail_fast` - If `true`, stop processing after the first failed
+    ///   entry. If `false`, continue processing the remaining entries.
+    ///
+    /// # Returns
+    /// `Ok` with a [`router_common::BatchResult`]. Its `successes` list
+    /// contains the zero-based indices of successfully deprecated entries;
+    /// its `failures` list contains the zero-based indices and
+    /// [`router_common::BatchItemError`] for entries that could not be
+    /// deprecated. For example, a missing version or an already-deprecated
+    /// version is recorded as an item failure.
+    ///
+    /// # Errors
+    /// * [`RegistryError::Unauthorized`] — if `caller` is not the admin.
+    /// * [`RegistryError::BatchTooLarge`] — if `entries` contains more than
+    ///   `MAX_BULK_BATCH_SIZE` entries.
+    /// * [`RegistryError::NotInitialized`] — if the registry has not been
+    ///   initialized.
+    ///
+    /// These errors fail the whole call. By contrast, failures while
+    /// processing individual entries are returned in the `BatchResult` and
+    /// do not produce an outer error.
     pub fn deprecate_many(
         env: Env,
         caller: Address,
