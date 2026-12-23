@@ -1275,6 +1275,18 @@ mod tests {
     }
 
     #[test]
+    fn test_register_before_initialize_returns_not_initialized() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register_contract(None, RouterRegistry);
+        let client = RouterRegistryClient::new(&env, &contract_id);
+        let name = String::from_str(&env, "oracle");
+        let addr = Address::generate(&env);
+        let result = client.try_register(&Address::generate(&env), &name, &addr, &1);
+        assert_eq!(result, Err(Ok(RegistryError::NotInitialized)));
+    }
+
+    #[test]
     fn test_register_and_get() {
         let (env, admin, client) = setup();
         let name = String::from_str(&env, "oracle");

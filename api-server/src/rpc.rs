@@ -25,6 +25,18 @@ fn total_fee_with_surge(base_fee: i64, resource_fee: i64, surge_multiplier: u32)
         / 100
 }
 
+/// Picks the surge multiplier and `high_load` flag for the given network
+/// load, and computes the resulting `total_fee` in one step.
+fn compute_surge_fee(base_fee: i64, resource_fee: i64, network_load_bps: u32) -> (i64, u32, bool) {
+    let (surge_multiplier, high_load) = if network_load_bps >= SURGE_THRESHOLD_BPS {
+        (SURGE_MULTIPLIER, true)
+    } else {
+        (NORMAL_MULTIPLIER, false)
+    };
+    let total_fee = total_fee_with_surge(base_fee, resource_fee, surge_multiplier);
+    (total_fee, surge_multiplier, high_load)
+}
+
 #[derive(Debug, Clone)]
 pub struct SorobanRpcClient {
     pub rpc_url: String,
@@ -159,12 +171,8 @@ impl SorobanRpcClient {
                     }
                 };
                 let base_fee = BASE_FEE;
-                let (surge_multiplier, high_load) = if network_load_bps >= SURGE_THRESHOLD_BPS {
-                    (SURGE_MULTIPLIER, true)
-                } else {
-                    (NORMAL_MULTIPLIER, false)
-                };
-                let total_fee = total_fee_with_surge(base_fee, resource_fee, surge_multiplier);
+                let (total_fee, surge_multiplier, high_load) =
+                    compute_surge_fee(base_fee, resource_fee, network_load_bps);
                 let diagnostics = Self::format_events(&result.events);
                 Ok(FeeBreakdown {
                     base_fee,
@@ -466,12 +474,8 @@ impl SorobanRpcClient {
                 scaled
             }
         };
-        let (surge_multiplier, high_load) = if network_load_bps >= SURGE_THRESHOLD_BPS {
-            (SURGE_MULTIPLIER, true)
-        } else {
-            (NORMAL_MULTIPLIER, false)
-        };
-        let total_fee = total_fee_with_surge(base_fee, resource_fee, surge_multiplier);
+        let (total_fee, surge_multiplier, high_load) =
+            compute_surge_fee(base_fee, resource_fee, network_load_bps);
         FeeBreakdown {
             base_fee,
             resource_fee,
@@ -628,6 +632,86 @@ mod tests {
     }
 
     #[test]
+    fn parse_route_entry_from_rpc_error_field_is_err() {
+        let result = serde_json::json!({ "error": "contract panicked" });
+        let parsed = SorobanRpcClient::parse_route_entry_from_rpc(&result);
+        assert!(parsed.is_err(), "a real simulation error must be Err, not Ok(None)");
+    }
+
+    #[test]
+    fn parse_route_entry_from_rpc_missing_results_is_none() {
+        let result = serde_json::json!({});
+        let parsed = SorobanRpcClient::parse_route_entry_from_rpc(&result).unwrap();
+        assert!(parsed.is_none());
+    }
+
+    #[test]
+    fn parse_route_entry_from_rpc_empty_results_is_none() {
+        let result = serde_json::json!({ "results": [] });
+        let parsed = SorobanRpcClient::parse_route_entry_from_rpc(&result).unwrap();
+        assert!(parsed.is_none());
+    }
+
+    #[test]
+    fn parse_route_entry_from_rpc_null_xdr_is_none() {
+        let result = serde_json::json!({ "results": [ { "xdr": null } ] });
+        let parsed = SorobanRpcClient::parse_route_entry_from_rpc(&result).unwrap();
+        assert!(parsed.is_none());
+    }
+
+    #[test]
+    fn parse_route_entry_from_rpc_missing_map_is_none() {
+        // xdr present but has no "map" key at all (e.g. a void/unit return).
+        let result = serde_json::json!({ "results": [ { "xdr": { "void": null } } ] });
+        let parsed = SorobanRpcClient::parse_route_entry_from_rpc(&result).unwrap();
+        assert!(parsed.is_none());
+    }
+
+    #[test]
+    fn parse_route_entry_from_rpc_empty_address_is_none() {
+        // A map is present, but the "address" entry's value never resolves
+        // to a string, so address stays empty and the final guard applies.
+        let result = serde_json::json!({
+            "results": [ { "xdr": { "map": [
+                { "key": { "sym": "address" }, "val": {} },
+                { "key": { "sym": "name" }, "val": { "str": "oracle/get_price" } }
+            ] } } ]
+        });
+        let parsed = SorobanRpcClient::parse_route_entry_from_rpc(&result).unwrap();
+        assert!(parsed.is_none());
+    }
+
+    #[test]
+    fn parse_route_entry_from_rpc_full_entry_with_metadata() {
+        let result = serde_json::json!({
+            "results": [ { "xdr": { "map": [
+                { "key": { "sym": "address" }, "val": { "address": "GCADDRESS" } },
+                { "key": { "sym": "name" }, "val": { "str": "oracle/get_price" } },
+                { "key": { "sym": "paused" }, "val": { "b": true } },
+                { "key": { "sym": "updated_by" }, "val": { "address": "GCUPDATER" } },
+                { "key": { "sym": "metadata" }, "val": { "map": [
+                    { "key": { "sym": "description" }, "val": { "str": "primary oracle route" } },
+                    { "key": { "sym": "owner" }, "val": { "address": "GCOWNER" } },
+                    { "key": { "sym": "tags" }, "val": { "vec": [
+                        { "str": "oracle" },
+                        { "str": "price" }
+                    ] } }
+                ] } }
+            ] } } ]
+        });
+        let parsed = SorobanRpcClient::parse_route_entry_from_rpc(&result)
+            .unwrap()
+            .expect("a fully-populated map must parse to Some");
+
+        assert_eq!(parsed.address, "GCADDRESS");
+        assert_eq!(parsed.name, "oracle/get_price");
+        assert!(parsed.paused);
+        assert_eq!(parsed.updated_by, "GCUPDATER");
+
+        let metadata = parsed.metadata.expect("metadata must be present");
+        assert_eq!(metadata.description, "primary oracle route");
+        assert_eq!(metadata.owner, "GCOWNER");
+        assert_eq!(metadata.tags, vec!["oracle".to_string(), "price".to_string()]);
     fn base64_decode_full_groups_no_padding() {
         // "TWFuTWFu" = "Man" encoded twice back-to-back (8 chars, two full
         // 4-byte groups through the main loop, no padding remainder).
