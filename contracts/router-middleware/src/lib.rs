@@ -63,6 +63,10 @@ pub enum DataKey {
     /// (route, caller) pair, so an arbitrary address can't forge circuit
     /// breaker / call-log state for a route it never actually called into.
     PendingCallMarker(String, Address), // (route, caller) -> bool
+    /// Conditional middleware config for a (route, caller).
+    MiddlewareCondition(String, Address),
+    /// Reentrancy guard per route.
+    Executing(String),
 }
 
 // ── Types ─────────────────────────────────────────────────────────────────────
@@ -256,6 +260,19 @@ pub enum RateLimitStrategy {
     Throttle,
     /// Allow the call and log that the limit was exceeded (soft enforcement).
     LogOnly,
+}
+
+/// Conditional middleware rule for a (route, caller) pair.
+///
+/// When present, middleware hooks only apply if the request context matches.
+/// `require_success_history` means the caller must have at least one prior
+/// successful logged call for the route (based on CallLogSummary).
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct MiddlewareCondition {
+    pub enabled: bool,
+    pub require_success_history: bool,
+    pub min_ledger: u32,
 }
 
 // ── Contract ──────────────────────────────────────────────────────────────────
@@ -468,6 +485,43 @@ impl RouterMiddleware {
                 .instance()
                 .remove(&DataKey::Executing(route.clone()));
             return Err(MiddlewareError::MiddlewareDisabled);
+        }
+
+        // ── Conditional middleware execution ────────────────────────────────
+        // Allows middleware to run only when a configured condition matches.
+        if let Some(condition) = env
+            .storage()
+            .instance()
+            .get::<DataKey, MiddlewareCondition>(&DataKey::MiddlewareCondition(
+                route.clone(),
+                caller.clone(),
+            ))
+        {
+            let mut should_skip = false;
+            if !condition.enabled {
+                should_skip = true;
+            }
+            if !should_skip && condition.min_ledger > 0 && env.ledger().sequence() < condition.min_ledger {
+                should_skip = true;
+            }
+            if !should_skip && condition.require_success_history {
+                let summary: Option<CallLogSummary> = env
+                    .storage()
+                    .instance()
+                    .get(&DataKey::CallLogSummary(route.clone()));
+                let ok = summary.map(|s| s.success_count > 0).unwrap_or(false);
+                if !ok {
+                    should_skip = true;
+                }
+            }
+            if should_skip {
+                env.storage().instance().remove(&DataKey::Executing(route.clone()));
+                // Keep pre/post pairing consistent for callers.
+                env.storage()
+                    .instance()
+                    .set(&DataKey::PendingCallMarker(route.clone(), caller.clone()), &true);
+                return Ok(());
+            }
         }
 
         // ── Per-route validation + state computation ─────────────────────────
@@ -777,6 +831,38 @@ impl RouterMiddleware {
             .instance()
             .get(&DataKey::GlobalEnabled)
             .unwrap_or(true)
+    }
+
+    /// Configure conditional middleware execution for a (route, caller).
+    /// When configured, pre_call skips enforcement unless conditions match.
+    pub fn set_middleware_condition(
+        env: Env,
+        caller: Address,
+        route: String,
+        target: Address,
+        enabled: bool,
+        require_success_history: bool,
+        min_ledger: u32,
+    ) -> Result<(), MiddlewareError> {
+        caller.require_auth();
+        router_common::require_admin_simple!(&env, &caller, &DataKey::Admin, MiddlewareError)?;
+        router_common::extend_instance_ttl(&env, INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
+        let condition = MiddlewareCondition { enabled, require_success_history, min_ledger };
+        env.storage()
+            .instance()
+            .set(&DataKey::MiddlewareCondition(route, target), &condition);
+        Ok(())
+    }
+
+    /// Read a configured conditional middleware rule.
+    pub fn get_middleware_condition(
+        env: Env,
+        route: String,
+        target: Address,
+    ) -> Option<MiddlewareCondition> {
+        env.storage()
+            .instance()
+            .get(&DataKey::MiddlewareCondition(route, target))
     }
 
     /// Get total calls processed.
