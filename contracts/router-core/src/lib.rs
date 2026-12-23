@@ -35,6 +35,7 @@
 //! - `admin_transferred` ΓÇö Admin transferred (old_admin, new_admin)
 
 pub mod scoring;
+pub mod groups;
 
 use soroban_sdk::{
     contract, contracterror, contractimpl, contracttype, Address, Env, String, Symbol, Vec,
@@ -63,6 +64,8 @@ pub enum DataKey {
 
     /// Configurable weights used by the composite scoring formula.
     ScoringWeights,
+    /// Traffic split configuration for a route name.
+    Split(String),
 }
 
 // ── Constants ────────────────────────────────────────────────────────────────
@@ -159,6 +162,55 @@ pub struct ScoringWeights {
     /// Divisor applied to `fee_bps` (must be > 0). Default: 10.
     pub fee_divisor: i64,
 }
+
+/// Default scoring weights used when none have been explicitly configured via
+/// [`RouterCore::set_scoring_weights`].
+///
+/// Values: `liquidity_weight = 1`, `reliability_weight = 1`, `fee_divisor = 10`.
+pub const DEFAULT_SCORING_WEIGHTS: ScoringWeights = ScoringWeights {
+    liquidity_weight: 1,
+    reliability_weight: 1,
+    fee_divisor: 10,
+};
+
+/// A single weighted target for A/B traffic splitting.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct SplitTarget {
+    /// The route name to forward traffic to.
+    pub route: String,
+    /// Relative traffic weight for this target.
+    pub weight: u32,
+}
+
+/// Traffic split configuration for a route.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct SplitConfig {
+    pub targets: Vec<SplitTarget>,
+    pub total_weight: u32,
+}
+
+/// Health status for a single route.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct RouteHealth {
+    pub name: String,
+    pub registered: bool,
+    pub paused: bool,
+    pub expired: bool,
+    pub address: Option<Address>,
+}
+
+/// Overall health report for the router.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct HealthReport {
+    pub router_paused: bool,
+    pub route_count: u32,
+    pub routes: Vec<RouteHealth>,
+}
+
 
 /// Resolution-specific errors returned by [`RouterCore::batch_resolve`].
 ///
@@ -308,20 +360,6 @@ impl RouterCore {
     ///
     /// Associates a human-readable `name` with a target contract `address`.
     /// The route starts in an unpaused state. Caller must be the admin.
-    ///
-    /// # Arguments
-    /// * `env` - The Soroban environment.
-    /// * `caller` - The address initiating the call; must be the admin.
-    /// * `name` - A unique human-readable identifier for the route. Must not be empty or whitespace-only.
-    /// * `address` - The contract address this route resolves to.
-    ///
-    /// # Returns
-    /// `Ok(())` on success.
-    ///
-    /// # Errors
-    /// * [`RouterError::Unauthorized`] ΓÇö if `caller` is not the admin.
-    /// * [`RouterError::RouteAlreadyExists`] ΓÇö if a route with `name` already exists.
-    /// * [`RouterError::NotInitialized`] ΓÇö if the contract has not been initialized.
     pub fn register_route(
         env: Env,
         caller: Address,
@@ -329,88 +367,9 @@ impl RouterCore {
         address: Address,
         metadata: Option<RouteMetadata>,
     ) -> Result<(), RouterError> {
-        router_common::extend_instance_ttl(&env, INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
-        caller.require_auth();
-        router_common::require_admin_simple!(&env, &caller, &DataKey::Admin, RouterError)?;
-
-        // Use shared validation helper
-        Self::validate_route_name(&env, &name)?;
-
-        // Validate address is not the zero address
-        if Self::is_zero_address(&env, &address) {
-            return Err(RouterError::InvalidAddress);
-        }
-
-        // Enforce MaxRoutes cap before registering
-        let count: u32 = env
-            .storage()
-            .instance()
-            .get(&DataKey::RouteCount)
-            .unwrap_or(0);
-        let max: u32 = env
-            .storage()
-            .instance()
-            .get(&DataKey::MaxRoutes)
-            .unwrap_or(1_000);
-        if count >= max {
-            return Err(RouterError::TooManyRoutes);
-        }
-
-        // Validate metadata if provided
-        if let Some(ref meta) = metadata {
-            if meta.description.len() > MAX_METADATA_DESCRIPTION_LEN {
-                return Err(RouterError::InvalidMetadata);
-            }
-            if meta.tags.len() > MAX_METADATA_TAGS {
-                return Err(RouterError::InvalidMetadata);
-            }
-            for tag in meta.tags.iter() {
-                let tlen = tag.len() as usize;
-                if tlen == 0 {
-                    return Err(RouterError::InvalidMetadata);
-                }
-                let mut tbuf = [0u8; 256];
-                tag.copy_into_slice(&mut tbuf[..tlen]);
-                if tbuf[..tlen].iter().all(|&b| b == b' ') {
-                    return Err(RouterError::InvalidMetadata);
-                }
-            }
-        }
-
-        let entry = RouteEntry {
-            address,
-            name: name.clone(),
-            paused: false,
-            updated_by: caller,
-            expires_at: None,
-        };
-        env.storage()
-            .instance()
-            .set(&DataKey::Route(name.clone()), &entry);
-
-        if let Some(meta) = metadata {
-            env.storage()
-                .instance()
-                .set(&DataKey::Metadata(name.clone()), &meta);
-        }
-
-        let mut route_names = Self::get_route_names(&env);
-        route_names.push_back(name.clone());
-        env.storage()
-            .instance()
-            .set(&DataKey::RouteNames, &route_names);
-
-        env.storage()
-            .instance()
-            .set(&DataKey::RouteCount, &(count + 1));
-
-        env.events().publish(
-            (Symbol::new(&env, router_common::EVENT_ROUTE_REGISTERED),),
-            (name.clone(), entry.address.clone()),
-        );
-
-        Ok(())
+        Self::register_route_internal(&env, &caller, name, address, metadata, None)
     }
+
 
     /// Register a new route by name with an optional time-to-live.
     ///
@@ -1042,6 +1001,142 @@ impl RouterCore {
         Ok(())
     }
 
+
+    /// Register a route under a version prefix (e.g. "v1" + "users" => "v1/users").
+    pub fn register_versioned_route(
+        env: Env,
+        caller: Address,
+        version: String,
+        name: String,
+        address: Address,
+    ) -> Result<String, RouterError> {
+        Self::validate_route_name(&env, &version)?;
+        let versioned_name = Self::normalize_version_name(&env, &version, &name);
+        Self::register_route_internal(&env, &caller, versioned_name.clone(), address, None, None)?;
+        Ok(versioned_name)
+    }
+
+    /// List registered routes that belong to a version prefix (e.g. "v1").
+    pub fn get_routes_by_version(env: Env, version: String) -> Vec<String> {
+        router_common::extend_instance_ttl(&env, INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
+        let mut out = Vec::new(&env);
+        // Match names starting with "version/" by byte comparison.
+        let mut vbuf = [0u8; 64];
+        let mut vlen: u32 = version.len();
+        if vlen > 64 { vlen = 64; }
+        version.copy_into_slice(&mut vbuf[..vlen as usize]);
+        for name in Self::get_route_names(&env).iter() {
+            let mut nbuf = [0u8; 65];
+            let mut nlen: u32 = name.len();
+            if nlen > 65 { nlen = 65; }
+            name.copy_into_slice(&mut nbuf[..nlen as usize]);
+            let mut matches = nlen > vlen + 1 && nbuf[vlen as usize] == b'/';
+            if matches {
+                for i in 0..(vlen as usize) {
+                    if nbuf[i] != vbuf[i] { matches = false; break; }
+                }
+            }
+            if matches {
+                let expired = env
+                    .storage()
+                    .instance()
+                    .get::<DataKey, RouteEntry>(&DataKey::Route(name.clone()))
+                    .map(|e| is_route_expired(&env, &e))
+                    .unwrap_or(false);
+                if !expired {
+                    out.push_back(name);
+                }
+            }
+        }
+        out
+    }
+
+    /// Configure a weighted traffic split for a route name.
+    /// Targets must reference existing routes and weights must sum to 100.
+    pub fn set_route_split(
+        env: Env,
+        caller: Address,
+        name: String,
+        targets: Vec<SplitTarget>,
+    ) -> Result<(), RouterError> {
+        router_common::extend_instance_ttl(&env, INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
+        caller.require_auth();
+        router_common::require_admin_simple!(&env, &caller, &DataKey::Admin, RouterError)?;
+
+        if targets.is_empty() {
+            return Err(RouterError::InvalidRouteName);
+        }
+        let mut total: u32 = 0;
+        for t in targets.iter() {
+            if t.weight == 0 {
+                return Err(RouterError::InvalidScore);
+            }
+            if !env.storage().instance().has(&DataKey::Route(t.route.clone())) {
+                return Err(RouterError::RouteNotFound);
+            }
+            total = total.saturating_add(t.weight);
+        }
+        if total != 100 {
+            return Err(RouterError::InvalidScore);
+        }
+        let config = SplitConfig { targets, total_weight: total };
+        env.storage().instance().set(&DataKey::Split(name), &config);
+        Ok(())
+    }
+
+    /// Resolve a route using a configured traffic split.
+    /// `seed` selects the target deterministically (0-99).
+    pub fn resolve_split(env: Env, name: String, seed: u32) -> Result<Address, RouterError> {
+        router_common::extend_instance_ttl(&env, INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
+        if !env.storage().instance().has(&DataKey::Admin) {
+            return Err(RouterError::NotInitialized);
+        }
+        let paused: bool = env.storage().instance().get(&DataKey::Paused).unwrap_or(false);
+        if paused {
+            return Err(RouterError::RouterPaused);
+        }
+
+        let config: SplitConfig = env
+            .storage()
+            .instance()
+            .get(&DataKey::Split(name.clone()))
+            .ok_or(RouterError::RouteNotFound)?;
+
+        let mut roll = seed % config.total_weight;
+        let mut chosen: Option<String> = None;
+        let mut last: Option<String> = None;
+        for t in config.targets.iter() {
+            last = Some(t.route.clone());
+            if roll < t.weight {
+                chosen = Some(t.route.clone());
+                break;
+            }
+            roll -= t.weight;
+        }
+        let target_name = chosen.unwrap_or_else(|| last.unwrap());
+        Self::resolve(env, target_name)
+    }
+
+    /// Build a health report for all registered routes.
+    pub fn health_check(env: Env) -> HealthReport {
+        router_common::extend_instance_ttl(&env, INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
+        let names = Self::get_route_names(&env);
+        let mut routes = Vec::new(&env);
+        let mut count: u32 = 0;
+        for name in names.iter() {
+            count += 1;
+            let entry: Option<RouteEntry> = env.storage().instance().get(&DataKey::Route(name.clone()));
+            let (registered, paused, expired, address) = if let Some(e) = entry.clone() {
+                let exp = is_route_expired(&env, &e);
+                (true, e.paused, exp, Some(e.address))
+            } else {
+                (false, false, false, None)
+            };
+            routes.push_back(RouteHealth { name: name.clone(), registered, paused, expired, address });
+        }
+        let router_paused: bool = env.storage().instance().get(&DataKey::Paused).unwrap_or(false);
+        HealthReport { router_paused, route_count: count, routes }
+    }
     /// Get a route entry by name.
     ///
     /// Returns the full [`RouteEntry`] for the given `name`, or `None` if no
@@ -2347,6 +2442,84 @@ impl RouterCore {
     /// # Errors
     /// * [`RouterError::InvalidRouteName`] ΓÇö if the name is empty, whitespace-only, longer than 64 chars, or contains disallowed characters.
     /// * [`RouterError::RouteAlreadyExists`] ΓÇö if the name conflicts with an existing route or alias.
+    /// Check that every field of `score` is within [`MAX_SCORE_VALUE`].
+    ///
+    /// Shared by [`Self::set_route_score`] and [`Self::set_route_scores_batch`]
+    /// so both paths enforce identical bounds.
+    fn normalize_version_name(env: &Env, version: &String, route: &String) -> String {
+        let mut vbuf = [0u8; 64];
+        let mut vlen = version.len() as usize;
+        if vlen > 64 { vlen = 64; }
+        version.copy_into_slice(&mut vbuf[..vlen]);
+
+        let mut rbuf = [0u8; 64];
+        let mut rlen = route.len() as usize;
+        if rlen > 64 { rlen = 64; }
+        route.copy_into_slice(&mut rbuf[..rlen]);
+
+        let mut has_prefix = rlen > vlen && rbuf[vlen] == b'/';
+        if has_prefix {
+            let mut i = 0;
+            while i < vlen {
+                if rbuf[i] != vbuf[i] { has_prefix = false; break; }
+                i += 1;
+            }
+        }
+        if has_prefix {
+            return route.clone();
+        }
+
+        let mut out = [0u8; 129];
+        out[..vlen].copy_from_slice(&vbuf[..vlen]);
+        out[vlen] = b'/';
+        out[(vlen + 1)..(vlen + 1 + rlen)].copy_from_slice(&rbuf[..rlen]);
+        let total = vlen + 1 + rlen;
+        let s = core::str::from_utf8(&out[..total]).unwrap_or("");
+        String::from_str(env, s)
+    }
+
+    fn normalize_version_name(env: &Env, version: &String, route: &String) -> String {
+        let mut vbuf = [0u8; 64];
+        let mut vlen = version.len() as usize;
+        if vlen > 64 { vlen = 64; }
+        version.copy_into_slice(&mut vbuf[..vlen]);
+
+        let mut rbuf = [0u8; 64];
+        let mut rlen = route.len() as usize;
+        if rlen > 64 { rlen = 64; }
+        route.copy_into_slice(&mut rbuf[..rlen]);
+
+        let mut has_prefix = rlen > vlen && rbuf[vlen] == b'/';
+        if has_prefix {
+            let mut i = 0;
+            while i < vlen {
+                if rbuf[i] != vbuf[i] { has_prefix = false; break; }
+                i += 1;
+            }
+        }
+        if has_prefix {
+            return route.clone();
+        }
+
+        let mut out = [0u8; 129];
+        out[..vlen].copy_from_slice(&vbuf[..vlen]);
+        out[vlen] = b'/';
+        out[(vlen + 1)..(vlen + 1 + rlen)].copy_from_slice(&rbuf[..rlen]);
+        let total = vlen + 1 + rlen;
+        let s = core::str::from_utf8(&out[..total]).unwrap_or("");
+        String::from_str(env, s)
+    }
+
+    fn validate_score(score: &RouteScore) -> Result<(), RouterError> {
+        if score.liquidity_score > MAX_SCORE_VALUE
+            || score.fee_bps > MAX_SCORE_VALUE
+            || score.reliability_score > MAX_SCORE_VALUE
+        {
+            return Err(RouterError::InvalidScore);
+        }
+        Ok(())
+    }
+
     fn validate_route_name(env: &Env, name: &String) -> Result<(), RouterError> {
         // Empty or longer than 64 characters is invalid.
         let len = name.len();
@@ -2401,6 +2574,7 @@ impl RouterCore {
     /// The zero address is used as a sentinel for "no owner" / invalid address.
     /// Extracted into a helper to avoid duplicating the comparison logic across
     /// `register_route` and `register_route_internal`.
+
     fn is_zero_address(env: &Env, address: &Address) -> bool {
         let zero_address = Address::from_string(&String::from_str(env, ZERO_ADDRESS_STR));
         *address == zero_address
@@ -2453,6 +2627,9 @@ impl RouterCore {
             ),
             RouterError::InvalidScoringWeights => router_common::BatchItemError::Custom(
                 soroban_sdk::String::from_str(env, "InvalidScoringWeights"),
+            ),
+            RouterError::BatchTooLarge => router_common::BatchItemError::Custom(
+                soroban_sdk::String::from_str(env, "BatchTooLarge"),
             ),
         }
     }

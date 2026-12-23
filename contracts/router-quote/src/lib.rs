@@ -83,16 +83,28 @@ pub struct FeeTier {
 #[contracterror]
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub enum QuoteError {
+    /// `initialize` was called on a contract that has already been initialized.
     AlreadyInitialized = 1,
+    /// A view or mutating function was called before `initialize` set up the
+    /// contract's admin/config state.
     NotInitialized = 2,
+    /// The calling address is not the configured admin, for an entry point
+    /// that requires admin authorization.
     Unauthorized = 3,
+    /// `amount_in` on a quote request is not strictly positive.
     InvalidAmount = 4,
+    /// A `fee_bps` value (either a flat route fee or a [`FeeTier`]'s fee)
+    /// exceeds [`BPS_DENOMINATOR`] (10000 bps = 100%).
     InvalidFeeBps = 5,
+    /// `get_best_quote` or `get_quotes_sorted` was called with an empty
+    /// `requests` vector.
     NoQuotesProvided = 6,
     // NOTE: value 7 (RouteNotFound) is retired — it was declared but never
     // constructed or returned by any function in this crate. Do not reuse
     // numeric value 7 in future variants to avoid ambiguity with errors
     // surfaced by old deployed contract versions.
+    /// A fee or output-amount calculation overflowed `i128` during quote
+    /// computation.
     ArithmeticOverflow = 8,
     /// The configured-routes index has reached [`MAX_TRACKED_ROUTES`]; cannot add more.
     TooManyRoutes = 9,

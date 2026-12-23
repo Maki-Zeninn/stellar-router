@@ -42,11 +42,18 @@ pub enum DataKey {
     CallLogSummary(String),           // route_name -> CallLogSummary
     RateLimitStrategy(String),        // route_name -> RateLimitStrategy
     CallerRateLimit(String, Address), // (route, caller) -> CallerRateLimitConfig
-    /// Per-route reentrancy guard. Set to `true` at the start of `pre_call`
-    /// and removed before every return (success or error). An admin
-    /// `reset_guard(route)` is provided for emergency recovery in case the
-    /// flag is ever left set by an unexpected panic path.
-    Executing(String), // route_name -> bool
+    /// Timestamp of the last rate limit pruning for a route (to throttle O(n) pruning operations).
+    LastRateLimitPrune(String), // route_name -> u64
+    /// Issue #1634: set by a successful `pre_call(caller, route)` and
+    /// consumed (removed) by the next `post_call(caller, route, ..)`. Ties
+    /// outcome reporting to a prior, authorised `pre_call` for the same
+    /// (route, caller) pair, so an arbitrary address can't forge circuit
+    /// breaker / call-log state for a route it never actually called into.
+    PendingCallMarker(String, Address), // (route, caller) -> bool
+    /// Conditional middleware config for a (route, caller).
+    MiddlewareCondition(String, Address),
+    /// Reentrancy guard per route.
+    Executing(String),
 }
 
 // ── Types ─────────────────────────────────────────────────────────────────────
@@ -84,7 +91,8 @@ pub struct RouteConfig {
     pub enabled: bool,
     /// Circuit breaker failure threshold (0 = disabled)
     pub failure_threshold: u32,
-    /// Circuit breaker recovery window in seconds
+    /// Circuit breaker recovery window in seconds (0 = circuit never
+    /// auto-recovers; requires an admin to call `reset_circuit_breaker`)
     pub recovery_window_seconds: u64,
     /// Max call log entries to keep (0 = disabled)
     pub log_retention: u32,
@@ -195,7 +203,15 @@ pub enum MiddlewareError {
 #[contracttype]
 #[derive(Clone, Debug, PartialEq)]
 pub struct CallerRateLimitConfig {
+    /// Max calls allowed per window for this caller on this route
+    /// (0 = unlimited for this caller, and it also exempts them from the
+    /// route-level limit, matching the `max_calls_per_window == 0`
+    /// convention).
     pub max_calls: u32,
+    /// Window size in seconds this override's `max_calls` applies to.
+    /// Must be nonzero when `max_calls > 0` (`configure_caller_rate_limit`
+    /// rejects that pair); `window_secs == 0` is only valid alongside
+    /// `max_calls == 0`, i.e. the "unlimited" `{0, 0}` override.
     pub window_secs: u64,
 }
 
@@ -209,6 +225,19 @@ pub enum RateLimitStrategy {
     Throttle,
     /// Allow the call and log that the limit was exceeded (soft enforcement).
     LogOnly,
+}
+
+/// Conditional middleware rule for a (route, caller) pair.
+///
+/// When present, middleware hooks only apply if the request context matches.
+/// `require_success_history` means the caller must have at least one prior
+/// successful logged call for the route (based on CallLogSummary).
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct MiddlewareCondition {
+    pub enabled: bool,
+    pub require_success_history: bool,
+    pub min_ledger: u32,
 }
 
 // ── Contract ──────────────────────────────────────────────────────────────────
@@ -232,6 +261,10 @@ impl RouterMiddleware {
     }
 
     /// Configure a route's middleware settings.
+    ///
+    /// A `recovery_window_seconds` of 0 disables automatic recovery: once
+    /// the circuit opens it never transitions to half-open on its own and
+    /// can only be cleared by an admin via `reset_circuit_breaker`.
     #[allow(clippy::too_many_arguments)]
     pub fn configure_route(
         env: Env,
@@ -348,6 +381,43 @@ impl RouterMiddleware {
             return Err(MiddlewareError::MiddlewareDisabled);
         }
 
+        // ── Conditional middleware execution ────────────────────────────────
+        // Allows middleware to run only when a configured condition matches.
+        if let Some(condition) = env
+            .storage()
+            .instance()
+            .get::<DataKey, MiddlewareCondition>(&DataKey::MiddlewareCondition(
+                route.clone(),
+                caller.clone(),
+            ))
+        {
+            let mut should_skip = false;
+            if !condition.enabled {
+                should_skip = true;
+            }
+            if !should_skip && condition.min_ledger > 0 && env.ledger().sequence() < condition.min_ledger {
+                should_skip = true;
+            }
+            if !should_skip && condition.require_success_history {
+                let summary: Option<CallLogSummary> = env
+                    .storage()
+                    .instance()
+                    .get(&DataKey::CallLogSummary(route.clone()));
+                let ok = summary.map(|s| s.success_count > 0).unwrap_or(false);
+                if !ok {
+                    should_skip = true;
+                }
+            }
+            if should_skip {
+                env.storage().instance().remove(&DataKey::Executing(route.clone()));
+                // Keep pre/post pairing consistent for callers.
+                env.storage()
+                    .instance()
+                    .set(&DataKey::PendingCallMarker(route.clone(), caller.clone()), &true);
+                return Ok(());
+            }
+        }
+
         // ── Per-route validation + state computation ─────────────────────────
         let new_route_call_state = if let Some(config) = env
             .storage()
@@ -365,15 +435,7 @@ impl RouterMiddleware {
                 .storage()
                 .instance()
                 .get(&DataKey::RouteCallState(route.clone()))
-                .unwrap_or(RouteCallState {
-                    rate_limits: Map::new(&env),
-                    circuit_breaker: CircuitBreakerState {
-                        failure_count: 0,
-                        opened_at: 0,
-                        is_open: false,
-                        is_half_open: false,
-                    },
-                });
+                .unwrap_or_else(|| circuit_breaker::default_route_call_state(&env));
 
             let mut state_changed = Self::prune_stale_rate_limits(
                 &env,
@@ -602,6 +664,38 @@ impl RouterMiddleware {
             .instance()
             .get(&DataKey::GlobalEnabled)
             .unwrap_or(true)
+    }
+
+    /// Configure conditional middleware execution for a (route, caller).
+    /// When configured, pre_call skips enforcement unless conditions match.
+    pub fn set_middleware_condition(
+        env: Env,
+        caller: Address,
+        route: String,
+        target: Address,
+        enabled: bool,
+        require_success_history: bool,
+        min_ledger: u32,
+    ) -> Result<(), MiddlewareError> {
+        caller.require_auth();
+        router_common::require_admin_simple!(&env, &caller, &DataKey::Admin, MiddlewareError)?;
+        router_common::extend_instance_ttl(&env, INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
+        let condition = MiddlewareCondition { enabled, require_success_history, min_ledger };
+        env.storage()
+            .instance()
+            .set(&DataKey::MiddlewareCondition(route, target), &condition);
+        Ok(())
+    }
+
+    /// Read a configured conditional middleware rule.
+    pub fn get_middleware_condition(
+        env: Env,
+        route: String,
+        target: Address,
+    ) -> Option<MiddlewareCondition> {
+        env.storage()
+            .instance()
+            .get(&DataKey::MiddlewareCondition(route, target))
     }
 
     /// Get total calls processed.
@@ -881,6 +975,9 @@ impl RouterMiddleware {
     }
 
     /// Reset circuit breaker for a route.
+    ///
+    /// This admin call is the only recovery path for routes configured with
+    /// `recovery_window_seconds == 0`, whose open circuits never auto-recover.
     pub fn reset_circuit_breaker(
         env: Env,
         caller: Address,
@@ -1043,15 +1140,7 @@ impl RouterMiddleware {
                 .storage()
                 .instance()
                 .get(&DataKey::RouteCallState(route.clone()))
-                .unwrap_or(RouteCallState {
-                    rate_limits: Map::new(&env),
-                    circuit_breaker: CircuitBreakerState {
-                        failure_count: 0,
-                        opened_at: 0,
-                        is_open: false,
-                        is_half_open: false,
-                    },
-                });
+                .unwrap_or_else(|| circuit_breaker::default_route_call_state(&env));
 
             let state: RateLimitState =
                 route_call_state
@@ -1280,6 +1369,24 @@ mod tests {
         assert_eq!(result, Err(Ok(MiddlewareError::MiddlewareDisabled)));
     }
 
+    // ── Issue #987: initialize()'s AlreadyInitialized error path had no
+    // test coverage — every test used setup(), which initializes exactly
+    // once, so a second call was never actually exercised ─────────────────
+
+    #[test]
+    fn test_initialize_twice_returns_already_initialized() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register_contract(None, RouterMiddleware);
+        let client = RouterMiddlewareClient::new(&env, &contract_id);
+        let admin = Address::generate(&env);
+        client.initialize(&admin);
+
+        let other = Address::generate(&env);
+        let result = client.try_initialize(&other);
+        assert_eq!(result, Err(Ok(MiddlewareError::AlreadyInitialized)));
+    }
+
     #[test]
     fn test_unauthorized_configure_fails() {
         let (env, _admin, client) = setup();
@@ -1287,6 +1394,27 @@ mod tests {
         let route = String::from_str(&env, "oracle/get_price");
         let result = client.try_configure_route(&attacker, &route, &10, &60, &true, &0, &0, &0, &0);
         assert_eq!(result, Err(Ok(MiddlewareError::Unauthorized)));
+    }
+
+    // ── Issue #985: configure_route's InvalidConfig branches had no direct
+    // test coverage (only the per-caller override path was tested) ──────────
+
+    #[test]
+    fn test_configure_route_zero_window_with_max_calls_fails() {
+        let (env, admin, client) = setup();
+        let route = String::from_str(&env, "oracle/get_price");
+        let result = client.try_configure_route(&admin, &route, &5, &0, &true, &0, &0, &0, &0);
+        assert_eq!(result, Err(Ok(MiddlewareError::InvalidConfig)));
+    }
+
+    #[test]
+    fn test_configure_route_log_retention_over_cap_fails() {
+        let (env, admin, client) = setup();
+        let route = String::from_str(&env, "oracle/get_price");
+        let over_cap = RouterMiddleware::MAX_LOG_RETENTION + 1;
+        let result =
+            client.try_configure_route(&admin, &route, &5, &60, &true, &0, &0, &over_cap, &0);
+        assert_eq!(result, Err(Ok(MiddlewareError::InvalidConfig)));
     }
 
     #[test]
@@ -1537,6 +1665,50 @@ mod tests {
     }
 
     #[test]
+    fn test_get_route_config_matches_configured_route() {
+        let (env, admin, client) = setup();
+        let route = String::from_str(&env, "oracle/price");
+        client.configure_route(&admin, &route, &5, &60, &true, &3, &120, &50, &2);
+        let config = client.get_route_config(&route).unwrap();
+        assert_eq!(
+            config,
+            RouteConfig {
+                max_calls_per_window: 5,
+                window_seconds: 60,
+                enabled: true,
+                failure_threshold: 3,
+                recovery_window_seconds: 120,
+                log_retention: 50,
+                burst_allowance: 2,
+            }
+        );
+    }
+
+    #[test]
+    fn test_get_route_config_none_for_unconfigured_route() {
+        let (env, _admin, client) = setup();
+        let route = String::from_str(&env, "oracle/never_configured");
+        assert_eq!(client.get_route_config(&route), None);
+    }
+
+    #[test]
+    fn test_get_admin_before_initialize_is_not_initialized() {
+        // Issue #989: the real public contract method is `get_admin`, not
+        // `admin` — `admin` does not exist on this contract (the stale name
+        // predates the Issue #1328 get_-prefix rename). A fresh, never-
+        // initialized instance (deliberately not using setup(), which always
+        // calls initialize) must surface NotInitialized as an error rather
+        // than panicking or returning a default admin address.
+        let env = Env::default();
+        let contract_id = env.register_contract(None, RouterMiddleware);
+        let client = RouterMiddlewareClient::new(&env, &contract_id);
+        assert_eq!(
+            client.try_get_admin(),
+            Err(Ok(MiddlewareError::NotInitialized))
+        );
+    }
+
+    #[test]
     fn test_circuit_breaker_state_none_before_failures() {
         let (env, admin, client) = setup();
         let route = String::from_str(&env, "oracle/get_price");
@@ -1661,6 +1833,181 @@ mod tests {
         assert_eq!(
             state_still_in_window.window_start, state.window_start,
             "window_start should not change within window"
+        );
+    }
+
+    // ── Issue #1317: view functions must use per-caller effective window ──────
+
+    /// rate_limit_state must use the caller's override window (10 s), not the
+    /// route's base window (60 s).  After 15 s the override window has elapsed
+    /// but the route window has not.  Before the fix the view reported stale
+    /// nonzero calls because it used 60 s for the elapsed check.
+    #[test]
+    fn test_rate_limit_state_uses_caller_override_window() {
+        let (env, admin, client) = setup();
+        let route = String::from_str(&env, "oracle/get_price");
+        // Route: 60 s window, 10 calls max.
+        client.configure_route(&admin, &route, &10, &60, &true, &0, &0, &0, &0);
+        let caller = Address::generate(&env);
+        // Override: 10 s window, 5 calls max.
+        client.configure_caller_rate_limit(&admin, &route, &caller, &5, &10);
+
+        // Make 3 calls inside the override window.
+        client.pre_call(&caller, &route);
+        client.pre_call(&caller, &route);
+        client.pre_call(&caller, &route);
+
+        let t0 = env.ledger().timestamp();
+
+        let mid_window = client.get_rate_limit_state(&route, &caller).unwrap();
+        assert_eq!(
+            mid_window.calls_in_window, 3,
+            "3 calls inside the 10 s override window"
+        );
+
+        // Advance 15 s — past the 10 s override window but well before the 60 s route window.
+        env.ledger().set_timestamp(t0 + 15);
+
+        let after_override_window = client.get_rate_limit_state(&route, &caller).unwrap();
+        assert_eq!(
+            after_override_window.calls_in_window, 0,
+            "override window elapsed: rate_limit_state must report 0, not stale counts"
+        );
+    }
+
+    /// get_route_rate_limit_stats must also use each caller's effective window.
+    /// A caller whose override window (10 s) has elapsed must contribute 0 calls
+    /// to the aggregate, even if the route's base window (60 s) has not elapsed.
+    #[test]
+    fn test_get_route_rate_limit_stats_uses_per_caller_effective_window() {
+        let (env, admin, client) = setup();
+        let route = String::from_str(&env, "oracle/get_price");
+        // Route: 60 s window, 10 calls max.
+        client.configure_route(&admin, &route, &10, &60, &true, &0, &0, &0, &0);
+        let caller_with_override = Address::generate(&env);
+        let caller_without_override = Address::generate(&env);
+        // Override for first caller: 10 s window.
+        client.configure_caller_rate_limit(&admin, &route, &caller_with_override, &5, &10);
+
+        let t0 = env.ledger().timestamp();
+
+        // Both callers make 2 calls inside their respective windows.
+        client.pre_call(&caller_with_override, &route);
+        client.pre_call(&caller_with_override, &route);
+        client.pre_call(&caller_without_override, &route);
+        client.pre_call(&caller_without_override, &route);
+
+        let stats_before = client.get_route_rate_limit_stats(&route).unwrap();
+        assert_eq!(stats_before.total_calls_in_window, 4);
+
+        // Advance 15 s — override window (10 s) has elapsed, route window (60 s) has not.
+        env.ledger().set_timestamp(t0 + 15);
+
+        let stats_after = client.get_route_rate_limit_stats(&route).unwrap();
+        // caller_with_override's window expired → 0 calls from them.
+        // caller_without_override's 60 s window still active → 2 calls still counted.
+        assert_eq!(
+            stats_after.total_calls_in_window, 2,
+            "only the caller whose window is still active should be counted"
+        );
+    }
+
+    /// get_route_rate_limit_stats returns None when the route has never had
+    /// a RouteCallState written for it (no pre_call has ever gone through
+    /// `rate_limit::rate_limit_state`'s write path), independent of the
+    /// configured-but-empty `rate_limits` map case also returning None.
+    #[test]
+    fn test_get_route_rate_limit_stats_returns_none_when_no_calls_recorded() {
+        let (_env, admin, client) = setup();
+        let route = String::from_str(&_env, "oracle/get_price");
+        client.configure_route(&admin, &route, &10, &60, &true, &0, &0, &0, &0);
+
+        assert_eq!(client.get_route_rate_limit_stats(&route), None);
+    }
+
+    /// With multiple callers whose windows all remain current, the aggregate
+    /// must sum every caller's calls and violations and report the earliest
+    /// real `window_start` among them — not just the first or last caller
+    /// iterated. Two callers start their windows at different timestamps to
+    /// make the "earliest" selection meaningful.
+    #[test]
+    fn test_get_route_rate_limit_stats_aggregates_multiple_current_callers() {
+        let (env, admin, client) = setup();
+        let route = String::from_str(&env, "oracle/get_price");
+        // 60 s window, 1 call max, Throttle so over-limit calls persist as violations.
+        client.configure_route(&admin, &route, &1, &60, &true, &0, &0, &0, &0);
+        client.set_rate_limit_strategy(&admin, &route, &RateLimitStrategy::Throttle);
+
+        let caller_a = Address::generate(&env);
+        let caller_b = Address::generate(&env);
+        let t0 = env.ledger().timestamp();
+
+        // caller_a starts its window at t0: 1 allowed call + 1 violation.
+        client.pre_call(&caller_a, &route);
+        client.pre_call(&caller_a, &route);
+
+        // caller_b starts its window later, at t0 + 10, with a single allowed call.
+        env.ledger().set_timestamp(t0 + 10);
+        client.pre_call(&caller_b, &route);
+
+        let stats = client.get_route_rate_limit_stats(&route).unwrap();
+        assert_eq!(
+            stats.total_calls_in_window, 2,
+            "1 in-window call from each caller"
+        );
+        assert_eq!(
+            stats.total_violations, 1,
+            "only caller_a's second call is a violation"
+        );
+        assert_eq!(
+            stats.window_start, t0,
+            "caller_a's window_start (t0) is earlier than caller_b's (t0 + 10)"
+        );
+    }
+
+    /// A caller whose window has elapsed contributes 0 calls to the aggregate
+    /// (traced in get_route_rate_limit_stats: elapsed callers are folded in as
+    /// `(0, now)`), but their previously recorded `total_violations` is still
+    /// summed unconditionally — the elapsed check only gates `calls_in_window`
+    /// and `window_start`, not `total_violations`. A still-current caller's
+    /// calls and window_start must still be reflected accurately.
+    #[test]
+    fn test_get_route_rate_limit_stats_excludes_elapsed_caller_calls_but_not_violations() {
+        let (env, admin, client) = setup();
+        let route = String::from_str(&env, "oracle/get_price");
+        // 60 s window, 1 call max, Throttle so over-limit calls persist as violations.
+        client.configure_route(&admin, &route, &1, &60, &true, &0, &0, &0, &0);
+        client.set_rate_limit_strategy(&admin, &route, &RateLimitStrategy::Throttle);
+
+        let caller_elapsed = Address::generate(&env);
+        let caller_current = Address::generate(&env);
+        let t0 = env.ledger().timestamp();
+
+        // caller_elapsed's window starts at t0: 1 allowed call + 1 violation.
+        client.pre_call(&caller_elapsed, &route);
+        client.pre_call(&caller_elapsed, &route);
+
+        // caller_current's window starts later, at t0 + 30, with 1 allowed call.
+        env.ledger().set_timestamp(t0 + 30);
+        client.pre_call(&caller_current, &route);
+
+        // Advance to t0 + 61: caller_elapsed's 60 s window (started at t0) has
+        // elapsed; caller_current's 60 s window (started at t0 + 30) has not.
+        env.ledger().set_timestamp(t0 + 61);
+
+        let stats = client.get_route_rate_limit_stats(&route).unwrap();
+        assert_eq!(
+            stats.total_calls_in_window, 1,
+            "caller_elapsed's call must not be counted; caller_current's 1 call still is"
+        );
+        assert_eq!(
+            stats.total_violations, 1,
+            "caller_elapsed's violation is still summed even though its window elapsed"
+        );
+        assert_eq!(
+            stats.window_start, t0 + 30,
+            "caller_elapsed folds in as `now` (t0 + 61) once elapsed, so caller_current's \
+             real window_start (t0 + 30) is the earliest"
         );
     }
 
@@ -2884,8 +3231,51 @@ mod tests {
         assert!(found, "guard_reset event must be emitted");
     }
 
-    /// Multiple routes each have an independent Executing guard; blocking one
-    /// route must not affect calls on a different route.
+    /// reset_rate_limit clears a caller's RateLimitState so the next call
+    /// starts a fresh window instead of continuing to count against the
+    /// limit it was about to exceed.
+    #[test]
+    fn test_reset_rate_limit_clears_caller_state() {
+        let (env, admin, client) = setup();
+        let route = String::from_str(&env, "oracle/get_price");
+        // max 2 calls per 60s window
+        client.configure_route(&admin, &route, &2, &60, &true, &0, &0, &0, &0);
+
+        let caller = Address::generate(&env);
+        client.pre_call(&caller, &route);
+        client.pre_call(&caller, &route);
+        // Third call in the same window is rejected: the caller is now rate-limited.
+        assert_eq!(
+            client.try_pre_call(&caller, &route),
+            Err(Ok(MiddlewareError::RateLimitExceeded))
+        );
+
+        client.reset_rate_limit(&admin, &route, &caller);
+
+        // The entry is gone entirely, not just zeroed.
+        assert!(client.get_rate_limit_state(&route, &caller).is_none());
+
+        // A fresh window starts: the caller can make calls again without
+        // immediately tripping the limit it had just hit.
+        assert!(client.try_pre_call(&caller, &route).is_ok());
+        let state = client.get_rate_limit_state(&route, &caller).unwrap();
+        assert_eq!(state.calls_in_window, 1);
+    }
+
+    /// reset_rate_limit is admin-only; an unauthorized caller must receive Unauthorized.
+    #[test]
+    fn test_reset_rate_limit_unauthorized_fails() {
+        let (env, _admin, client) = setup();
+        let route = String::from_str(&env, "oracle/get_price");
+        let attacker = Address::generate(&env);
+        let target_caller = Address::generate(&env);
+
+        let result = client.try_reset_rate_limit(&attacker, &route, &target_caller);
+        assert_eq!(result, Err(Ok(MiddlewareError::Unauthorized)));
+    }
+
+    /// Issue #1636: rate-limit state is per route; exhausting one route's
+    /// limit must not affect calls on a different route.
     #[test]
     fn test_reentrancy_guard_is_per_route() {
         let (env, admin, client) = setup();
