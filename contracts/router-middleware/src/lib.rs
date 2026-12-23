@@ -104,7 +104,8 @@ pub struct RouteConfig {
     pub enabled: bool,
     /// Circuit breaker failure threshold (0 = disabled)
     pub failure_threshold: u32,
-    /// Circuit breaker recovery window in seconds
+    /// Circuit breaker recovery window in seconds (0 = circuit never
+    /// auto-recovers; requires an admin to call `reset_circuit_breaker`)
     pub recovery_window_seconds: u64,
     /// Max call log entries to keep (0 = disabled)
     pub log_retention: u32,
@@ -233,7 +234,15 @@ pub enum MiddlewareError {
 #[contracttype]
 #[derive(Clone, Debug, PartialEq)]
 pub struct CallerRateLimitConfig {
+    /// Max calls allowed per window for this caller on this route
+    /// (0 = unlimited for this caller, and it also exempts them from the
+    /// route-level limit, matching the `max_calls_per_window == 0`
+    /// convention).
     pub max_calls: u32,
+    /// Window size in seconds this override's `max_calls` applies to.
+    /// Must be nonzero when `max_calls > 0` (`configure_caller_rate_limit`
+    /// rejects that pair); `window_secs == 0` is only valid alongside
+    /// `max_calls == 0`, i.e. the "unlimited" `{0, 0}` override.
     pub window_secs: u64,
 }
 
@@ -314,6 +323,10 @@ impl RouterMiddleware {
     }
 
     /// Configure a route's middleware settings.
+    ///
+    /// A `recovery_window_seconds` of 0 disables automatic recovery: once
+    /// the circuit opens it never transitions to half-open on its own and
+    /// can only be cleared by an admin via `reset_circuit_breaker`.
     #[allow(clippy::too_many_arguments)]
     pub fn configure_route(
         env: Env,
@@ -474,15 +487,7 @@ impl RouterMiddleware {
                 .storage()
                 .instance()
                 .get(&DataKey::RouteCallState(route.clone()))
-                .unwrap_or(RouteCallState {
-                    rate_limits: Map::new(&env),
-                    circuit_breaker: CircuitBreakerState {
-                        failure_count: 0,
-                        opened_at: 0,
-                        is_open: false,
-                        is_half_open: false,
-                    },
-                });
+                .unwrap_or_else(|| circuit_breaker::default_route_call_state(&env));
 
             let now = env.ledger().timestamp();
             let last_prune: u64 = env
@@ -1124,6 +1129,9 @@ impl RouterMiddleware {
     }
 
     /// Reset circuit breaker for a route.
+    ///
+    /// This admin call is the only recovery path for routes configured with
+    /// `recovery_window_seconds == 0`, whose open circuits never auto-recover.
     pub fn reset_circuit_breaker(
         env: Env,
         caller: Address,
@@ -1283,15 +1291,7 @@ impl RouterMiddleware {
                 .storage()
                 .instance()
                 .get(&DataKey::RouteCallState(route.clone()))
-                .unwrap_or(RouteCallState {
-                    rate_limits: Map::new(&env),
-                    circuit_breaker: CircuitBreakerState {
-                        failure_count: 0,
-                        opened_at: 0,
-                        is_open: false,
-                        is_half_open: false,
-                    },
-                });
+                .unwrap_or_else(|| circuit_breaker::default_route_call_state(&env));
 
             let state: RateLimitState =
                 route_call_state
