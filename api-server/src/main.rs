@@ -90,8 +90,9 @@ struct Args {
     #[arg(long, env = "SOROBAN_RPC_URL")]
     rpc_url: String,
 
-    /// Router execution contract ID
-    #[arg(long, env = "ROUTER_EXECUTION_CONTRACT_ID")]
+    /// Router execution contract ID (reserved for a future feature; not yet
+    /// consumed by the server, so it is optional and defaults to empty).
+    #[arg(long, env = "ROUTER_EXECUTION_CONTRACT_ID", default_value = "")]
     execution_contract_id: String,
 
     /// Router core contract ID (for GET /routes)
