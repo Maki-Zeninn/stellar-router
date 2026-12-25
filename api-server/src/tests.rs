@@ -1908,4 +1908,76 @@ async fn test_trailing_slash_redirect_keeps_query_string() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::PERMANENT_REDIRECT);
     assert_eq!(resp.headers().get("location").unwrap(), "/docs/page?lang=en");
+// ── Issue #1733: hyphenated route parameter names ─────────────────────────────
+
+/// GET `uri` against `app` and return the status and the body as text.
+async fn get_text(app: Router, uri: &str) -> (StatusCode, String) {
+    let resp = app
+        .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (status, String::from_utf8(bytes.to_vec()).unwrap())
+}
+
+/// A `{user-id}` parameter is readable by its exact name from a map.
+#[tokio::test]
+async fn test_hyphenated_route_param_by_name() {
+    let app = Router::new().route(
+        "/users/{user-id}",
+        get(
+            |axum::extract::Path(params): axum::extract::Path<
+                std::collections::HashMap<String, String>,
+            >| async move { params.get("user-id").cloned().unwrap_or_default() },
+        ),
+    );
+
+    assert_eq!(
+        get_text(app, "/users/123").await,
+        (StatusCode::OK, "123".to_string())
+    );
+}
+
+/// A single hyphenated parameter is readable positionally.
+#[tokio::test]
+async fn test_hyphenated_route_param_positional() {
+    let app = Router::new().route(
+        "/users/{user-id}",
+        get(|axum::extract::Path(id): axum::extract::Path<String>| async move { id }),
+    );
+
+    assert_eq!(
+        get_text(app, "/users/123").await,
+        (StatusCode::OK, "123".to_string())
+    );
+}
+
+#[derive(serde::Deserialize)]
+struct UserOrderPath {
+    #[serde(rename = "user-id")]
+    user_id: String,
+    #[serde(rename = "order-id")]
+    order_id: String,
+}
+
+/// Several hyphenated parameters deserialize into a struct whose fields are
+/// renamed to the parameter names.
+#[tokio::test]
+async fn test_hyphenated_route_params_into_struct() {
+    let app = Router::new().route(
+        "/users/{user-id}/orders/{order-id}",
+        get(
+            |axum::extract::Path(path): axum::extract::Path<UserOrderPath>| async move {
+                format!("{}:{}", path.user_id, path.order_id)
+            },
+        ),
+    );
+
+    assert_eq!(
+        get_text(app, "/users/123/orders/abc-9").await,
+        (StatusCode::OK, "123:abc-9".to_string())
+    );
 }

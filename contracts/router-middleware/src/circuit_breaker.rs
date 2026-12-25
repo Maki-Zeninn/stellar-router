@@ -24,7 +24,6 @@ pub fn recovery_elapsed(cb: &CircuitBreakerState, config: &RouteConfig, now: u64
 /// blocked (circuit is open and recovery window has not elapsed).
 pub fn check_and_transition(
     env: &Env,
-    _route: &String,
     config: &RouteConfig,
     route_call_state: &mut RouteCallState,
 ) -> bool {
