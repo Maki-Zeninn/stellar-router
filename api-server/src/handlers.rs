@@ -165,13 +165,38 @@ pub async fn simulate(
         }
     };
 
+    let mut message = if breakdown.would_succeed {
+        "Simulation successful".to_string()
+    } else {
+        "Simulation indicates transaction would fail".to_string()
+    };
+
+    // Consume `route_details` when supplied: if the caller provided
+    // `expected_outputs`, sanity-check them against the simulated result and
+    // surface any mismatch in the response message.
+    if let Some(details) = &req.route_details {
+        if let Some(expected_outputs) = &details.expected_outputs {
+            let actual_outputs = breakdown
+                .diagnostics
+                .as_ref()
+                .map(|d| d.to_string())
+                .unwrap_or_default();
+            let expected = expected_outputs.join(", ");
+            if !expected_outputs.is_empty() && expected != actual_outputs {
+                message = format!(
+                    "{message} (route_details mismatch: expected [{expected}], got [{actual_outputs}])"
+                );
+            }
+        }
+    }
+
     if let Some(id) = &tx_id {
-        let (status, message) = if breakdown.would_succeed {
+        let (status, status_message) = if breakdown.would_succeed {
             (TransactionStatus::Confirmed, "simulation successful")
         } else {
             (TransactionStatus::Failed, "simulation indicates transaction would fail")
         };
-        state.broadcast_status(status_event(id, status, message));
+        state.broadcast_status(status_event(id, status, status_message));
     }
 
     Ok(Json(SimulateResponse {
@@ -190,11 +215,7 @@ pub async fn simulate(
             would_succeed: breakdown.would_succeed,
             diagnostics: breakdown.diagnostics,
         },
-        message: if breakdown.would_succeed {
-            "Simulation successful".to_string()
-        } else {
-            "Simulation indicates transaction would fail".to_string()
-        },
+        message,
     }))
 }
 
@@ -429,6 +450,21 @@ fn normalize_route_name(name: &str) -> String {
         .filter(|segment| !segment.is_empty())
         .collect::<Vec<_>>()
         .join("/")
+}
+
+/// Custom 404 handler, registered as the router fallback (Issue #1734).
+///
+/// Every request that matches no route, including paths under a nested
+/// group, gets a structured `NOT_FOUND` error body instead of axum's empty
+/// default 404.
+pub async fn not_found() -> impl IntoResponse {
+    (
+        StatusCode::NOT_FOUND,
+        Json(ErrorResponse::new(
+            ErrorCode::NotFound,
+            "No route matches the request path",
+        )),
+    )
 }
 
 /// Handles CORS preflight (`OPTIONS`) requests for API routes.

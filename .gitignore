@@ -49,3 +49,12 @@ coverage/
 # Load-test / artillery report output
 artillery-report*.json
 report.json
+
+# Additional tooling artifacts
+**/test-results/
+.cargo_home/
+rustc-ice-*.txt
+tarpaulin-report.html
+*.htmlcov
+flamegraph*.svg
+perf.data*

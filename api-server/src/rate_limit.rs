@@ -340,6 +340,53 @@ mod tests {
                 "{bad:?} must be rejected"
             );
         }
+    fn remaining_counts_down_to_zero_then_saturates() {
+        let rl = limiter(3, 60);
+        assert_eq!(rl.check_and_remaining("10.1.0.1").1, 2);
+        assert_eq!(rl.check_and_remaining("10.1.0.1").1, 1);
+        let (allowed, remaining) = rl.check_and_remaining("10.1.0.1");
+        assert!(allowed);
+        assert_eq!(remaining, 0);
+        let (allowed, remaining) = rl.check_and_remaining("10.1.0.1");
+        assert!(!allowed);
+        assert_eq!(remaining, 0);
+    }
+
+    #[test]
+    fn retry_after_secs_for_unknown_key_is_one() {
+        let rl = limiter(2, 60);
+        rl.check_and_remaining("10.2.0.1");
+        assert_eq!(rl.retry_after_secs("10.2.0.99"), 1);
+    }
+
+    #[test]
+    fn retry_after_secs_inside_active_window_is_at_least_one() {
+        let rl = limiter(2, 60);
+        rl.check_and_remaining("10.3.0.1");
+        assert!(rl.retry_after_secs("10.3.0.1") >= 1);
+
+        let exhausted = limiter(1, 60);
+        exhausted.check_and_remaining("10.3.0.2");
+        exhausted.check_and_remaining("10.3.0.2");
+        assert!(exhausted.retry_after_secs("10.3.0.2") >= 1);
+    }
+
+    #[test]
+    fn expired_window_resets_count_and_retry_after_secs() {
+        // A 1-nanosecond window has always elapsed by the next call, so the
+        // bucket deterministically takes the expired-window branch without
+        // sleeping.
+        let rl = RateLimiter::new(RateLimitConfig {
+            max_requests: 1,
+            window: Duration::from_nanos(1),
+        });
+        assert!(rl.check_and_remaining("10.4.0.1").0);
+        // Window expired again: the counter resets and the call is allowed,
+        // and `retry_after_secs` clamps an already-elapsed window to 1.
+        let (allowed, remaining) = rl.check_and_remaining("10.4.0.1");
+        assert!(allowed);
+        assert_eq!(remaining, 0);
+        assert_eq!(rl.retry_after_secs("10.4.0.1"), 1);
     }
 
     #[test]

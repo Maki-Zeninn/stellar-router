@@ -1,5 +1,6 @@
 mod handlers;
 mod rate_limit;
+mod route_metrics;
 mod rpc;
 mod state;
 mod types;
@@ -12,6 +13,7 @@ use anyhow::{Context, Result};
 use axum::{
     extract::{DefaultBodyLimit, Path},
     extract::DefaultBodyLimit,
+    extract::Path,
     http::{header, HeaderValue, Method, Request, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -89,8 +91,9 @@ struct Args {
     #[arg(long, env = "SOROBAN_RPC_URL")]
     rpc_url: String,
 
-    /// Router execution contract ID
-    #[arg(long, env = "ROUTER_EXECUTION_CONTRACT_ID")]
+    /// Router execution contract ID (reserved for a future feature; not yet
+    /// consumed by the server, so it is optional and defaults to empty).
+    #[arg(long, env = "ROUTER_EXECUTION_CONTRACT_ID", default_value = "")]
     execution_contract_id: String,
 
     /// Router core contract ID (for GET /routes)
@@ -122,6 +125,15 @@ struct Args {
     /// Enable case-insensitive route matching (e.g. `/Users` matches `/users`).
     #[arg(long, env = "CASE_INSENSITIVE_ROUTES", default_value_t = false)]
     case_insensitive_routes: bool,
+
+    /// Default handler timeout in seconds. Requests exceeding this return 504.
+    #[arg(long, env = "HANDLER_TIMEOUT_SECS", default_value = "30")]
+    handler_timeout_secs: u64,
+
+    /// Per-route timeout overrides as comma-separated `name=seconds` pairs.
+    /// Example: `users=5,health=1`. Applies to `/routes/:name` requests.
+    #[arg(long, env = "ROUTE_TIMEOUTS", default_value = "")]
+    route_timeouts: String,
 }
 
 #[tokio::main]
@@ -157,13 +169,26 @@ async fn main() -> Result<()> {
     }
     rate_limiter.spawn_sweeper();
 
-    let state = AppState::new(
+    let mut route_timeouts = std::collections::HashMap::new();
+    for item in args.route_timeouts.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let (name, secs) = item
+            .split_once('=')
+            .with_context(|| format!("invalid ROUTE_TIMEOUTS entry '{item}', expected name=seconds"))?;
+        let secs: u64 = secs
+            .parse()
+            .with_context(|| format!("invalid timeout seconds in ROUTE_TIMEOUTS entry '{item}'"))?;
+        route_timeouts.insert(name.to_string(), std::time::Duration::from_secs(secs));
+    }
+
+    let state = AppState::new_with_timeouts(
         args.rpc_url,
         args.execution_contract_id,
         args.router_core_contract_id,
         rate_limiter,
         args.rpc_timeout_secs,
         args.case_insensitive_routes,
+        std::time::Duration::from_secs(args.handler_timeout_secs),
+        route_timeouts,
     );
 
     let app = with_trailing_slash_normalization(build_app(state, &args.cors_origins));
@@ -222,6 +247,10 @@ pub(crate) fn build_app(state: AppState, cors_origins: &[String]) -> Router {
 
     let docs = SwaggerUi::new("/docs/{tail:.*}").url("/openapi.json", ApiDoc::openapi());
 
+    let app = Router::new()
+    // Issue #1728: per-route request counts and durations, served at /metrics.
+    let metrics = Arc::new(route_metrics::RouteMetrics::default());
+
     let mut app = Router::new()
         .route("/health", get(handlers::health))
         .route("/ready", get(handlers::ready))
@@ -230,15 +259,49 @@ pub(crate) fn build_app(state: AppState, cors_origins: &[String]) -> Router {
         .route("/routes/:name", get(get_route_decoded))
         .route("/ws", get(websocket::ws_handler))
         .route("/openapi.json", get(openapi_json))
+        .merge(docs)
+        // Issue #1734: unmatched requests get the custom 404 handler instead
+        // of axum's empty default 404.
+        .fallback(handlers::not_found);
+        .route(
+            "/metrics",
+            get(route_metrics::metrics_handler).with_state(metrics.clone()),
+        )
         .merge(docs);
 
-    // When case-insensitive route matching is enabled, normalize the request
-    // path to lowercase before routing so that e.g. `/Users` matches `/users`.
-    // This runs as the outermost layer so it sees every request first.
-    if case_insensitive_routes {
-        app = app.layer(middleware::from_fn(normalize_path_case_middleware));
-    }
+    // Issue #1742: there must be exactly one middleware stack, built here,
+    // in one canonical order. Layers are applied outermost-last: the last
+    // `.layer()` call wraps everything added before it, so it sees every
+    // request first and every response last. Canonical order (outer → inner):
+    //   request_id → path normalization → panic recovery → cors →
+    //   cors preflight → body limit → rate limit
+    // `rate_limit_middleware` must be innermost (added first here) so that
+    // `request_id_middleware` and `cors` wrap it — otherwise a 429 it returns
+    // bypasses CORS entirely (browsers see an opaque CORS failure instead of
+    // the 429 body) and never gets an `x-request-id`. `request_id_middleware`
+    // is applied outermost so that it observes and tags every request,
+    // including OPTIONS/CORS preflight requests, before `cors` can
+    // short-circuit them. Exactly one path-normalization layer is applied:
+    // the case-insensitive rewriter when enabled, otherwise the
+    // empty-segment collapser.
+    let app = app
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            rate_limit::rate_limit_middleware,
+        ))
+        .layer(DefaultBodyLimit::max(1024 * 1024))
+        .layer(middleware::from_fn(cors_preflight_middleware))
+        .layer(cors)
+        .layer(middleware::from_fn(panic_recovery_middleware));
 
+    let app = if case_insensitive_routes {
+        app.layer(middleware::from_fn(normalize_path_case_middleware))
+    } else {
+        app.layer(middleware::from_fn(normalize_path_middleware))
+    };
+
+    app.layer(middleware::from_fn(request_id_middleware))
+        .with_state(state)
     // Layers are applied outermost-last: the last `.layer()` call wraps
     // everything added before it, so it sees every request first and
     // every response last. `rate_limit_middleware` must be innermost
@@ -248,13 +311,25 @@ pub(crate) fn build_app(state: AppState, cors_origins: &[String]) -> Router {
     // never gets an `x-request-id`. `request_id_middleware` is applied
     // outermost so that it observes and tags every request, including
     // OPTIONS/CORS preflight requests, before `cors` can short-circuit them.
+    // `route_metrics_middleware` wraps the rate limiter so 429s are counted
+    // too.
+    // `handler_timeout_middleware` is outermost so it bounds total handler
+    // time (Issue #1768); per-route overrides are also enforced in handlers.
     app.layer(middleware::from_fn_with_state(
         state.clone(),
         rate_limit::rate_limit_middleware,
     ))
+    .layer(middleware::from_fn_with_state(
+        metrics,
+        route_metrics::route_metrics_middleware,
+    ))
     .layer(DefaultBodyLimit::max(1024 * 1024))
     .layer(cors)
     .layer(middleware::from_fn(request_id_middleware))
+    .layer(middleware::from_fn_with_state(
+        state.clone(),
+        handler_timeout_middleware,
+    ))
     .with_state(state)
 }
 
@@ -271,27 +346,6 @@ async fn normalize_path_case_middleware(mut req: Request<axum::body::Body>, next
         *req.uri_mut() = uri;
     }
     next.run(req).await
-        .merge(docs)
-        // Layers are applied outermost-last: the last `.layer()` call wraps
-        // everything added before it, so it sees every request first and
-        // every response last. `rate_limit_middleware` must be innermost
-        // (added first here) so that `request_id_middleware` and `cors`
-        // wrap it — otherwise a 429 it returns bypasses CORS entirely
-        // (browsers see an opaque CORS failure instead of the 429 body) and
-        // never gets an `x-request-id`, and CORS preflight `OPTIONS`
-        // requests get counted against the limit before `cors` can answer
-        // them.
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            rate_limit::rate_limit_middleware,
-        ))
-        .layer(DefaultBodyLimit::max(1024 * 1024))
-        .layer(middleware::from_fn(cors_preflight_middleware))
-        .layer(cors)
-        .layer(middleware::from_fn(panic_recovery_middleware))
-        .layer(middleware::from_fn(normalize_path_middleware))
-        .layer(middleware::from_fn(request_id_middleware))
-        .with_state(state)
 }
 
 /// Wraps the router so a trailing slash is trimmed before route matching
@@ -313,10 +367,80 @@ pub(crate) fn register_named_route(
     path: &str,
     method_router: axum::routing::MethodRouter<AppState>,
 ) -> Result<Router<AppState>> {
-    if !state.register_route_name(name) {
-        anyhow::bail!("duplicate route name registered: {}", name);
+    if let Err(duplicate) = state.register_route_name(name) {
+        anyhow::bail!("{}", duplicate);
     }
     Ok(router.route(path, method_router))
+}
+
+/// Joins a route-group prefix and a child path into one path with exactly
+/// one `/` between segments (Issue #1731), so nested groups concatenate:
+/// `join_route_prefix(&join_route_prefix("/api", "/v1"), "/users")` is
+/// `/api/v1/users`. Missing, doubled or trailing slashes on either side are
+/// ignored; an empty result is `/`.
+pub(crate) fn join_route_prefix(prefix: &str, path: &str) -> String {
+    let segments: Vec<&str> = prefix
+        .split('/')
+        .chain(path.split('/'))
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    format!("/{}", segments.join("/"))
+}
+
+/// Mounts `group` under `prefix` on `router` (Issue #1731). The prefix is
+/// normalized with [`join_route_prefix`] first, so `"v1"`, `"/v1"` and
+/// `"/v1/"` all nest at `/v1`, and a group nested inside another group ends
+/// up at the concatenation of both prefixes. An empty or `/` prefix merges
+/// the group instead, since axum does not allow nesting at the root.
+pub(crate) fn nest_route_group<S>(router: Router<S>, prefix: &str, group: Router<S>) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    let prefix = join_route_prefix(prefix, "");
+    if prefix == "/" {
+        router.merge(group)
+    } else {
+        router.nest(&prefix, group)
+    }
+}
+
+/// Returns the path a trailing-slash request should be redirected to, or
+/// `None` when no redirect is needed (Issue #1726).
+///
+/// The target is the path with every trailing `/` removed (`/` itself is
+/// never redirected). Because a target never ends with a slash, a request
+/// that was already redirected never qualifies again: the redirect cannot
+/// loop, even when a catch-all route (`/{*rest}`) matches both `/a/` and
+/// `/a`.
+pub(crate) fn trailing_slash_redirect_target(path: &str) -> Option<String> {
+    if path == "/" || !path.ends_with('/') {
+        return None;
+    }
+    let trimmed = path.trim_end_matches('/');
+    let target = if trimmed.is_empty() { "/" } else { trimmed };
+    if target == path {
+        None
+    } else {
+        Some(target.to_string())
+    }
+}
+
+/// Trailing-slash redirect (Issue #1726): answers `GET /a/` with a `308`
+/// to `/a`, keeping the query string, and passes every other request
+/// through. See [`trailing_slash_redirect_target`] for why this cannot
+/// produce a redirect loop with catch-all routes.
+pub(crate) async fn trailing_slash_redirect_middleware(
+    req: Request<axum::body::Body>,
+    next: Next,
+) -> Response {
+    if let Some(target) = trailing_slash_redirect_target(req.uri().path()) {
+        let location = match req.uri().query() {
+            Some(q) => format!("{}?{}", target, q),
+            None => target,
+        };
+        return axum::response::Redirect::permanent(&location).into_response();
+    }
+    next.run(req).await
 }
 
 /// Percent-decodes a route parameter, leaving undecodable sequences intact
@@ -341,14 +465,41 @@ pub(crate) fn percent_decode_param(raw: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// UUID route-parameter constraint (Issue #1730).
+///
+/// Accepts every valid textual UUID form, in any letter case: hyphenated
+/// (`550e8400-e29b-41d4-a716-446655440000`), braced
+/// (`{550e8400-e29b-41d4-a716-446655440000}`), simple (32 hex digits) and URN
+/// (`urn:uuid:...`). Surrounding whitespace is not accepted.
+pub(crate) fn is_valid_uuid_param(raw: &str) -> bool {
+    uuid::Uuid::try_parse(raw).is_ok()
+}
+
 /// Handler for `/routes/:name` that percent-decodes the `name` parameter
 /// before delegating to `handlers::get_route` (Issue #1784).
+/// Applies a per-route timeout when configured (Issue #1768).
 async fn get_route_decoded(
     axum::extract::State(state): axum::extract::State<AppState>,
     Path(name): Path<String>,
 ) -> Response {
     let decoded = percent_decode_param(&name);
-    handlers::get_route(axum::extract::State(state), Path(decoded)).await
+    let key = if state.case_insensitive_routes { decoded.to_ascii_lowercase() } else { decoded.clone() };
+    let timeout = state
+        .route_timeouts
+        .get(&key)
+        .copied()
+        .unwrap_or(state.handler_timeout);
+    match tokio::time::timeout(timeout, handlers::get_route(axum::extract::State(state), Path(decoded))).await {
+        Ok(resp) => resp.into_response(),
+        Err(_) => (
+            StatusCode::GATEWAY_TIMEOUT,
+            Json(crate::types::ErrorResponse::new(
+                crate::types::ErrorCode::InternalError,
+                "route handler timed out",
+            )),
+        )
+            .into_response(),
+    }
 }
 
 /// Catches panics raised while handling a request (including inside
@@ -375,14 +526,35 @@ async fn panic_recovery_middleware(req: Request<axum::body::Body>, next: Next) -
 }
 
 fn panic_response() -> Response {
-    let body = Json(crate::types::ErrorResponse {
-        error: crate::types::ErrorDetail {
-            code: crate::types::ErrorCode::InternalError,
-            message: "internal server error".to_string(),
-            details: None,
-        },
-    });
+    let body = Json(crate::types::ErrorResponse::new(
+        crate::types::ErrorCode::InternalError,
+        "internal server error",
+    ));
     (StatusCode::INTERNAL_SERVER_ERROR, body).into_response()
+}
+
+/// Enforces a global handler timeout (Issue #1768). This protects handlers
+/// that do not have a per-route timeout configured (e.g. `/simulate`).
+/// WebSocket upgrades are exempt because they are long-lived by design.
+async fn handler_timeout_middleware(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    req: Request<axum::body::Body>,
+    next: Next,
+) -> Response {
+    if req.uri().path() == "/ws" {
+        return next.run(req).await;
+    }
+    match tokio::time::timeout(state.handler_timeout, next.run(req)).await {
+        Ok(resp) => resp,
+        Err(_) => (
+            StatusCode::GATEWAY_TIMEOUT,
+            Json(crate::types::ErrorResponse::new(
+                crate::types::ErrorCode::InternalError,
+                "handler timed out",
+            )),
+        )
+            .into_response(),
+    }
 }
 
 /// Maps a file extension to a MIME content type (Issue #1785).
@@ -404,6 +576,8 @@ pub(crate) fn content_type_for_extension(ext: &str) -> &'static str {
         "wasm" => "application/wasm",
         _ => "application/octet-stream",
     }
+}
+
 /// Answers CORS preflight (`OPTIONS`) requests before they reach route
 /// dispatch or the rate limiter (Issue #1781). Without this, an `OPTIONS`
 /// request to a route that only registers `GET`/`POST` would fall through to
@@ -465,21 +639,11 @@ async fn request_id_middleware(req: Request<axum::body::Body>, next: Next) -> Re
 
     async move {
         info!(request_id = %request_id, %method, %uri, "incoming request");
-        let mut response = match std::panic::catch_unwind(AssertUnwindSafe(|| next.run(req))) {
-            Ok(fut) => match std::panic::catch_unwind(AssertUnwindSafe(|| {
-                futures::executor::block_on(fut)
-            })) {
-                Ok(response) => response,
-                Err(_) => {
-                    warn!(request_id = %request_id, "panic recovered while handling request");
-                    panic_response()
-                }
-            },
-            Err(_) => {
-                warn!(request_id = %request_id, "panic recovered before handling request");
-                panic_response()
-            }
-        };
+        // Panic recovery is handled once, by `panic_recovery_middleware`,
+        // which wraps this middleware — so a panic never escapes the layer
+        // stack without a 500 ErrorResponse. This middleware stays
+        // responsible only for tagging the request and its response.
+        let mut response = next.run(req).await;
         let status = response.status().as_u16();
         info!(request_id = %request_id, status, "request complete");
 
@@ -604,6 +768,8 @@ pub(crate) fn static_file_response(path: &std::path::Path, bytes: Vec<u8>) -> Re
         response.headers_mut().insert(header::CONTENT_TYPE, val);
     }
     response
+}
+
 #[cfg(test)]
 mod router_tests {
     use super::*;
@@ -621,6 +787,7 @@ mod router_tests {
             String::new(),
             rate_limiter,
             5,
+            false,
         )
     }
 
@@ -657,6 +824,32 @@ mod router_tests {
             .unwrap();
         let response = app.oneshot(req).await.unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    async fn metrics_endpoint_reports_route_requests() {
+        let app = build_app(test_state(), &["*".to_string()]);
+        let health = Request::builder()
+            .method(Method::GET)
+            .uri("/health")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(app.clone().oneshot(health).await.unwrap().status(), StatusCode::OK);
+
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/metrics")
+            .body(Body::empty())
+            .unwrap();
+        let response = app.oneshot(req).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        assert!(text.contains(
+            "http_requests_total{method=\"GET\",route=\"/health\",status=\"200\"} 1"
+        ));
+        assert!(text.contains(
+            "http_request_duration_seconds_count{method=\"GET\",route=\"/health\"} 1"
+        ));
     }
 
     #[tokio::test]
@@ -698,5 +891,22 @@ mod router_tests {
             .headers()
             .get(header::ACCESS_CONTROL_ALLOW_HEADERS)
             .is_some());
+    }
+}
+
+    /// Issue #1742: `request_id_middleware` is the outermost layer, so every
+    /// response — including middleware-generated ones — carries an
+    /// `x-request-id` header. If layer order regresses and any inner layer
+    /// ends up outside it, this fails.
+    #[tokio::test]
+    async fn every_response_carries_x_request_id() {
+        let app = build_app(test_state(), &["*".to_string()]);
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/health")
+            .body(Body::empty())
+            .unwrap();
+        let response = app.oneshot(req).await.unwrap();
+        assert!(response.headers().get("x-request-id").is_some());
     }
 }
