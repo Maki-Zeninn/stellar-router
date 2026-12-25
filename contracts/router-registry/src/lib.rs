@@ -49,8 +49,11 @@ pub struct ContractEntry {
 #[contracttype]
 #[derive(Clone, Debug, PartialEq)]
 pub struct BulkRegistrationInput {
+    /// Human-readable name to register the contract under.
     pub name: String,
+    /// The contract address to register.
     pub address: Address,
+    /// Version number; must be non-zero and greater than any existing version for `name`.
     pub version: u32,
 }
 
@@ -129,6 +132,22 @@ enum ConstraintOperator {
     Caret,
     Tilde,
     Exact,
+}
+
+/// A version constraint parsed once from its string form.
+///
+/// Produced by [`RouterRegistry::parse_constraint`] and consumed by
+/// [`RouterRegistry::matches`] so that a constraint string is decoded and
+/// parsed only once per lookup rather than once per candidate version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ParsedConstraint {
+    Gte(u32),
+    Lte(u32),
+    Gt(u32),
+    Lt(u32),
+    Caret(u32),
+    Tilde(u32),
+    Exact(u32),
 }
 
 // ── Contract ──────────────────────────────────────────────────────────────────
@@ -558,9 +577,13 @@ impl RouterRegistry {
             return Err(RegistryError::NotFound);
         }
 
+        // Parse the constraint once up front so the descending-order loop
+        // below only performs a cheap comparison per candidate version.
+        let parsed = Self::parse_constraint(&constraint_str)?;
+
         // Find the latest matching non-deprecated version, walking newest-first.
         let (found, any_constraint_match) = Self::latest_matching(&env, &name, &versions, |v| {
-            Self::version_matches_constraint(v, &constraint_str)
+            Ok(Self::matches(v, &parsed))
         })?;
         match found {
             Some(entry) => Ok(entry),
@@ -1181,7 +1204,7 @@ impl RouterRegistry {
     fn validate_constraint(constraint: &String) -> Result<(), RegistryError> {
         let (buf, len) = Self::constraint_str_buf(constraint)?;
         let s = core::str::from_utf8(&buf[..len]).map_err(|_| RegistryError::InvalidConstraint)?;
-        Self::parse_constraint(s).map(|_| ())
+        Self::parse_constraint_str(s).map(|_| ())
     }
 
     /// Parse a constraint string into its operator prefix and numeric value.
@@ -1189,9 +1212,9 @@ impl RouterRegistry {
     /// This is the single source of truth for the constraint grammar
     /// (`>=X`, `<=X`, `>X`, `<X`, `^X`, `~X`, or an exact version `X`),
     /// shared by [`validate_constraint`](Self::validate_constraint) and
-    /// [`version_matches_constraint`](Self::version_matches_constraint) so a
-    /// grammar change only needs to be made in one place.
-    fn parse_constraint(s: &str) -> Result<(ConstraintOperator, u32), RegistryError> {
+    /// [`parse_constraint`](Self::parse_constraint) so a grammar change only
+    /// needs to be made in one place.
+    fn parse_constraint_str(s: &str) -> Result<(ConstraintOperator, u32), RegistryError> {
         let (op, num_part) = if let Some(rest) = s.strip_prefix(">=") {
             (ConstraintOperator::Gte, rest)
         } else if let Some(rest) = s.strip_prefix("<=") {
@@ -1213,25 +1236,49 @@ impl RouterRegistry {
         Ok((op, value))
     }
 
+    /// Parse a `soroban_sdk::String` constraint into a [`ParsedConstraint`].
+    ///
+    /// Copies the constraint into a stack buffer once and delegates to the
+    /// shared grammar parser, so callers that evaluate many candidate
+    /// versions against the same constraint can parse it a single time.
+    fn parse_constraint(constraint: &String) -> Result<ParsedConstraint, RegistryError> {
+        let (buf, len) = Self::constraint_str_buf(constraint)?;
+        let constraint_str =
+            core::str::from_utf8(&buf[..len]).map_err(|_| RegistryError::InvalidConstraint)?;
+        let (op, base) = Self::parse_constraint_str(constraint_str)?;
+        Ok(match op {
+            ConstraintOperator::Gte => ParsedConstraint::Gte(base),
+            ConstraintOperator::Lte => ParsedConstraint::Lte(base),
+            ConstraintOperator::Gt => ParsedConstraint::Gt(base),
+            ConstraintOperator::Lt => ParsedConstraint::Lt(base),
+            ConstraintOperator::Caret => ParsedConstraint::Caret(base),
+            ConstraintOperator::Tilde => ParsedConstraint::Tilde(base),
+            ConstraintOperator::Exact => ParsedConstraint::Exact(base),
+        })
+    }
+
+    /// Cheap comparison of a candidate `version` against an already-parsed
+    /// constraint. Performs no allocation, copying or parsing.
+    fn matches(version: u32, parsed: &ParsedConstraint) -> bool {
+        match *parsed {
+            ParsedConstraint::Gte(base) => version >= base,
+            ParsedConstraint::Lte(base) => version <= base,
+            ParsedConstraint::Gt(base) => version > base,
+            ParsedConstraint::Lt(base) => version < base,
+            // Versions are flat integers, so caret and tilde both reduce to an
+            // exact match (see the `ConstraintOperator` doc).
+            ParsedConstraint::Caret(base)
+            | ParsedConstraint::Tilde(base)
+            | ParsedConstraint::Exact(base) => version == base,
+        }
+    }
+
     fn version_matches_constraint(
         version: u32,
         constraint: &String,
     ) -> Result<bool, RegistryError> {
-        let (buf, len) = Self::constraint_str_buf(constraint)?;
-        let constraint_str =
-            core::str::from_utf8(&buf[..len]).map_err(|_| RegistryError::InvalidConstraint)?;
-        let (op, base) = Self::parse_constraint(constraint_str)?;
-        Ok(match op {
-            ConstraintOperator::Gte => version >= base,
-            ConstraintOperator::Lte => version <= base,
-            ConstraintOperator::Gt => version > base,
-            ConstraintOperator::Lt => version < base,
-            // Versions are flat integers, so caret and tilde both reduce to an
-            // exact match (see the `ConstraintOperator` doc).
-            ConstraintOperator::Caret | ConstraintOperator::Tilde | ConstraintOperator::Exact => {
-                version == base
-            }
-        })
+        let parsed = Self::parse_constraint(constraint)?;
+        Ok(Self::matches(version, &parsed))
     }
 }
 
