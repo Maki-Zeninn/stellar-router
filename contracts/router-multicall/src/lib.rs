@@ -100,22 +100,6 @@ pub struct CallDescriptor {
     pub args: Vec<Val>,
 }
 
-/// Summary of a batch execution (legacy aggregate counts).
-#[contracttype]
-#[derive(Clone, Debug, PartialEq)]
-pub struct BatchSummary {
-    pub total: u32,
-    pub succeeded: u32,
-    pub failed: u32,
-    /// Number of calls that failed with a host-reported budget error.
-    ///
-    /// `instruction_budget` is not enforced by this contract, so this only
-    /// counts calls whose failure was reported by the host as a budget error
-    /// (`ScErrorType::Budget`). A call that fails for any other reason is
-    /// reported as `invoke_failed`, even if it declared a budget.
-    pub budget_exceeded_count: u32,
-}
-
 // ── Errors ────────────────────────────────────────────────────────────────────
 
 #[contracterror]

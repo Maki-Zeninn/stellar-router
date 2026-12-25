@@ -86,6 +86,7 @@ pub struct FeeEstimate {
     pub surge_multiplier: u32,
     pub high_load: bool,
     pub fee_estimated: bool,
+    pub simulated: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]

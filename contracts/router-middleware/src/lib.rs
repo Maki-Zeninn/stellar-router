@@ -3748,6 +3748,16 @@ mod tests {
     }
 
     #[test]
+    fn test_remove_caller_rate_limit_unauthorized_fails() {
+        let (env, _admin, client) = setup();
+        let route = String::from_str(&env, "oracle/price");
+        let attacker = Address::generate(&env);
+        let target = Address::generate(&env);
+        let result = client.try_remove_caller_rate_limit(&attacker, &route, &target);
+        assert_eq!(result, Err(Ok(MiddlewareError::Unauthorized)));
+    }
+
+    #[test]
     fn test_configure_caller_rate_limit_emits_event() {
         let (env, admin, client) = setup();
         let route = String::from_str(&env, "oracle/get_price");
@@ -3822,6 +3832,15 @@ mod tests {
         );
         assert_eq!(client.get_call_log_length(&route), 0);
         assert_eq!(client.get_call_log(&route).len(), 0);
+    }
+
+    #[test]
+    fn test_reset_route_call_log_unauthorized_fails() {
+        let (env, _admin, client) = setup();
+        let route = String::from_str(&env, "oracle/price");
+        let attacker = Address::generate(&env);
+        let result = client.try_reset_route_call_log(&attacker, &route);
+        assert_eq!(result, Err(Ok(MiddlewareError::Unauthorized)));
     }
 
     // ── Issue #814: caller rate limit config must reject window_secs == 0

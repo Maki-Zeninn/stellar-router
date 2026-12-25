@@ -100,7 +100,6 @@ pub struct FeeBreakdown {
     pub fee_estimated: bool,
     /// `true` only when fees were derived from a live RPC simulation.
     /// `false` when the heuristic fallback was used (RPC unreachable).
-    #[allow(dead_code)]
     pub simulated: bool,
     /// Diagnostic events from the RPC simulation, formatted as strings.
     /// Empty when the heuristic fallback was used.

@@ -299,7 +299,7 @@ impl RouterRegistry {
         // cross-contract health call below. A request that is going to be
         // rejected anyway must not pay the cost of — or risk the side
         // effects of — invoking the target contract (issue #1445).
-        Self::validate_registration(&env, &name, version)?;
+        Self::validate_registration(&env, &name, &address, version)?;
 
         if let Some(fn_sym) = health_fn {
             // SECURITY (issue #828): `try_invoke_contract` is a real
@@ -419,7 +419,9 @@ impl RouterRegistry {
                         return Ok(result);
                     }
                 }
-                if let Err(err) = Self::validate_registration(&env, &entry.name, entry.version) {
+                if let Err(err) =
+                    Self::validate_registration(&env, &entry.name, &entry.address, entry.version)
+                {
                     result.record_failure(idx, Self::registry_error_to_batch(&env, err));
                     Self::emit_bulk_register_completed(&env, &caller, &result);
                     return Ok(result);
@@ -439,7 +441,8 @@ impl RouterRegistry {
         } else {
             for (index, entry) in entries.iter().enumerate() {
                 let idx = index as u32;
-                match Self::validate_registration(&env, &entry.name, entry.version) {
+                match Self::validate_registration(&env, &entry.name, &entry.address, entry.version)
+                {
                     Ok(()) => match Self::register_entry(
                         &env,
                         &caller,
@@ -1004,7 +1007,12 @@ impl RouterRegistry {
         }
     }
 
-    fn validate_registration(env: &Env, name: &String, version: u32) -> Result<(), RegistryError> {
+    fn validate_registration(
+        env: &Env,
+        name: &String,
+        address: &Address,
+        version: u32,
+    ) -> Result<(), RegistryError> {
         if !router_common::validate_contract_name(name) {
             return Err(RegistryError::InvalidName);
         }
@@ -1024,6 +1032,18 @@ impl RouterRegistry {
                 return Err(RegistryError::InvalidVersion);
             }
         }
+        // Reject re-registration of an address that already maps to a
+        // different name, so the reverse-lookup index is never silently
+        // overwritten (issue #1022).
+        if let Some((existing_name, _existing_version)) = env
+            .storage()
+            .instance()
+            .get::<_, (String, u32)>(&DataKey::AddressIndex(address.clone()))
+        {
+            if existing_name != *name {
+                return Err(RegistryError::AlreadyRegistered);
+            }
+        }
         Ok(())
     }
 
@@ -1034,7 +1054,7 @@ impl RouterRegistry {
         address: Address,
         version: u32,
     ) -> Result<(), RegistryError> {
-        Self::validate_registration(env, &name, version)?;
+        Self::validate_registration(env, &name, &address, version)?;
         Self::write_entry(env, caller, name, address, version);
         Ok(())
     }
@@ -2269,6 +2289,21 @@ mod tests {
         let (env, _admin, client) = setup();
         let unknown = Address::generate(&env);
         assert!(client.get_entry_by_address(&unknown).is_none());
+    }
+
+    #[test]
+    fn test_register_same_address_under_different_name_rejected() {
+        let (env, admin, client) = setup();
+        let name1 = String::from_str(&env, "oracle");
+        let name2 = String::from_str(&env, "vault");
+        let addr = Address::generate(&env);
+        client.register(&admin, &name1, &addr, &1);
+        let result = client.try_register(&admin, &name2, &addr, &1);
+        assert_eq!(result, Err(Ok(RegistryError::AlreadyRegistered)));
+        // The original reverse-lookup mapping must be intact.
+        let entry = client.get_entry_by_address(&addr).unwrap();
+        assert_eq!(entry.name, name1);
+        assert_eq!(entry.version, 1);
     }
 
     #[test]
