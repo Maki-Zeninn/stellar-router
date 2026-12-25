@@ -116,6 +116,57 @@ The entry point for all routing. Maintains a name → address mapping and resolv
 contract addresses by route name. Supports pause controls at both the global and
 per-route level. Emits events on every resolution.
 
+#### Route registration API (router-core)
+
+Registering a route is an admin-only operation (`caller` must be the initialized
+admin). Route names must be 1–64 characters and may contain only ASCII letters,
+numbers, `-`, and `/`.
+
+```rust
+// Initialize the router (once).
+client.initialize(&admin, &Some(max_routes));
+
+// Register a permanent route (no TTL).
+client.register_route(
+    &admin,
+    &String::from_str(&env, "dex/v1-swap"),
+    &swap_contract_address,
+    &Some(RouteMetadata {
+        description: String::from_str(&env, "Primary swap route"),
+        tags: vec![&env, String::from_str(&env, "dex")],
+        owner: admin.clone(),
+    }),
+);
+
+// Resolve a route name to its contract address.
+let target = client.resolve(&String::from_str(&env, "dex/v1-swap"));
+
+// Register a route that expires after 10_000 ledgers.
+client.register_route_with_ttl(
+    &admin,
+    &String::from_str(&env, "promo/swap"),
+    &promo_contract_address,
+    &Some(10_000),
+);
+```
+
+- `register_route(caller, name, address, metadata)` — register a permanent
+  route. Fails with `RouteAlreadyExists` (duplicate name/alias), `InvalidRouteName`,
+  `InvalidMetadata`, `InvalidAddress` (zero address), or `TooManyRoutes`.
+- `register_route_with_ttl(caller, name, address, ttl_ledgers)` — register a
+  route that expires after `ttl_ledgers` (or permanent when `None`). An expired
+  route makes `resolve` return `RouteExpired`.
+- `update_route(caller, name, new_address)` / `remove_route(caller, name)` —
+  admin-managed lifecycle; `remove_route` also clears aliases, score, and
+  dependency edges (and refuses with `RouteInUse` if dependents exist).
+- `register_routes_batch(caller, routes, fail_fast)` — batch registration with
+  per-item success/failure reporting (`fail_fast` validates all-or-nothing
+  before applying).
+
+See `docs/api-reference.md` for the full function surface and error codes, and
+`types/route-config.d.ts` for TypeScript type definitions of the route config
+objects.
+
 ### router-registry
 A versioned address book. Each entry is keyed by `(name, version)`. Versions must
 increase monotonically. Old versions can be deprecated, and `get_latest` always

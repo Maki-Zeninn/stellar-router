@@ -124,16 +124,65 @@ different things depending on which contract returned it.
 **Contract:** `RouterCore`  
 **Purpose:** Central dispatcher — registers routes by name and resolves them to contract addresses.
 
-### `initialize(admin: Address, max_routes: Option<u32>) → Result<(), RouterError>`
-Sets up the admin, marks the router as unpaused, resets the total-routed counter, and sets the route cap (`max_routes`, default `1000`). `admin` must authorize.  
-Must be called exactly once before any other function.
+### Route registration patterns
 
-**Errors:** `AlreadyInitialized`, `InvalidRouteName` (`max_routes` is `Some(0)`)
+Route names are 1–64 characters and may contain only ASCII letters, numbers,
+`-`, and `/`. Registration is admin-only (`caller` must authorize and match the
+stored admin).
+
+**Basic route registration (permanent):**
 
 ```bash
 stellar contract invoke --id <CORE_ID> --network testnet --source admin \
-  -- initialize --admin <ADMIN_ADDRESS>
+  -- initialize --admin <ADMIN_ADDRESS> --max_routes 100
+
+stellar contract invoke --id <CORE_ID> --network testnet --source admin \
+  -- register_route --caller <ADMIN> --name oracle --address <CONTRACT_ID>
 ```
+
+**Register with metadata (description/tags/owner):**
+
+```bash
+stellar contract invoke --id <CORE_ID> --network testnet --source admin \
+  -- register_route --caller <ADMIN> --name dex/v1-swap --address <SWAP_CONTRACT_ID> \
+  --metadata '{"description":"Primary swap route","tags":["dex","swap"],"owner":"<OWNER_ADDRESS>"}'
+```
+
+**Register with a TTL (auto-expiring route):**
+
+```bash
+stellar contract invoke --id <CORE_ID> --network testnet --source admin \
+  -- register_route_with_ttl --caller <ADMIN> --name promo/swap --address <CONTRACT_ID> --ttl_ledgers 100000
+```
+
+**Batch registration (multiple routes in one call):**
+
+Use `register_routes_batch(caller, routes, fail_fast)`. With `fail_fast=true`
+the batch is validated and applied all-or-nothing on the first invalid item;
+with `fail_fast=false` valid items are applied and failures are reported per
+index in the returned `BatchResult`.
+
+**Route groups / nesting:** there is no separate "group" object; use `/` in
+names to namespace related routes (e.g. `dex/v1-swap`, `dex/v1-quote`). Each
+name is an independent route that can be resolved, paused, tagged, or given a
+TTL individually.
+
+**Route parameters / aliases:** routes are resolved by exact name. To expose an
+alternate name for an existing route, register an alias with
+`add_alias(caller, alias, target_route)`; resolving the alias returns the
+target route's address.
+
+**Middleware registration (per-route):** configure route-level middleware in the
+`router-middleware` contract with `configure_route(...)` (rate limits, circuit
+breaker, call logging). The middleware is keyed by the same route name used in
+`router-core`, and `pre_call`/`post_call` enforce/record behavior around a
+route invocation.
+
+### `initialize(admin: Address, max_routes: Option<u32>) → Result<(), RouterError>`
+Sets up the admin, marks the router as unpaused, resets the total-routed counter, and sets the route cap (`max_routes`, default `1000`). `admin` must authorize.  
+Must be called once before any other function.
+
+**Errors:** `AlreadyInitialized`, `InvalidRouteName` (`max_routes` is `Some(0)`)
 
 ---
 
@@ -141,11 +190,6 @@ stellar contract invoke --id <CORE_ID> --network testnet --source admin \
 Registers a new route, optionally with metadata (see [Tags & metadata](#tags--metadata)). `name` must be unique, non-empty and at most 64 characters. Caller must be admin.
 
 **Errors:** `Unauthorized`, `RouteAlreadyExists`, `NotInitialized`, `InvalidRouteName`, `InvalidAddress` (zero address), `InvalidMetadata`, `TooManyRoutes`
-
-```bash
-stellar contract invoke --id <CORE_ID> --network testnet --source admin \
-  -- register_route --caller <ADMIN> --name oracle --address <CONTRACT_ID>
-```
 
 ---
 

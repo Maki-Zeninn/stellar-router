@@ -27,6 +27,7 @@ use clap::Parser;
 use std::net::SocketAddr;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
+use tower_http::compression::CompressionLayer;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::normalize_path::NormalizePath;
 use tracing::{info, info_span, warn, Instrument};
@@ -345,6 +346,10 @@ pub(crate) fn build_app(state: AppState, cors_origins: &[String]) -> Router {
     // never gets an `x-request-id`. `request_id_middleware` is applied
     // outermost so that it observes and tags every request, including
     // OPTIONS/CORS preflight requests, before `cors` can short-circuit them.
+    //
+    // `CompressionLayer` negotiates gzip/br/deflate from the `Accept-Encoding`
+    // request header and only compresses compressible content types, so small
+    // or already-compressed responses are left untouched.
     // `route_metrics_middleware` wraps the rate limiter so 429s are counted
     // too.
     // `handler_timeout_middleware` is outermost so it bounds total handler
@@ -363,6 +368,7 @@ pub(crate) fn build_app(state: AppState, cors_origins: &[String]) -> Router {
         crate::transform::transform_middleware,
     ))
     .layer(cors)
+    .layer(CompressionLayer::new())
     .layer(middleware::from_fn(cors_preflight_middleware))
     .layer(middleware::from_fn(panic_recovery_middleware))
     .layer(middleware::from_fn(normalize_path_middleware))
