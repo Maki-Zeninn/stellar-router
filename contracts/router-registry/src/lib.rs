@@ -310,6 +310,35 @@ impl RouterRegistry {
     }
 
     /// Register multiple contract entries in one call.
+    ///
+    /// Each entry is validated against both existing storage and the other
+    /// entries earlier in this same batch (to catch two entries in one call
+    /// sharing a `(name, version)`, or a non-ascending version for the same
+    /// `name` within the batch) before being written.
+    ///
+    /// # Arguments
+    /// * `env` - The Soroban environment.
+    /// * `caller` - The address initiating the call; must be the admin.
+    /// * `entries` - The contract entries to register, up to `MAX_BULK_BATCH_SIZE`.
+    /// * `fail_fast` - If `true`, validation stops at the first invalid entry:
+    ///   the returned [`router_common::BatchResult`] contains exactly one
+    ///   failure (for that entry) and no successes, and nothing after it in
+    ///   the batch — valid or not — is written or recorded. If `false`, every
+    ///   entry is validated and (if valid) registered independently; the
+    ///   result contains one success-or-failure entry per input index,
+    ///   regardless of how many earlier entries failed.
+    ///
+    /// # Returns
+    /// A [`router_common::BatchResult`] with one [`router_common::BatchSuccess`]
+    /// or [`router_common::BatchFailure`] per processed entry, indexed by the
+    /// entry's position in `entries`. The call itself still returns `Ok` even
+    /// when individual entries fail — per-entry failures are reported inside
+    /// the `BatchResult`, not via the outer `Result`.
+    ///
+    /// # Errors
+    /// * [`RegistryError::Unauthorized`] — if `caller` is not the admin.
+    /// * [`RegistryError::BatchTooLarge`] — if `entries.len()` exceeds `MAX_BULK_BATCH_SIZE`.
+    /// * [`RegistryError::NotInitialized`] — if the contract has not been initialized.
     pub fn bulk_register(
         env: Env,
         caller: Address,
@@ -641,6 +670,46 @@ impl RouterRegistry {
         Ok(())
     }
 
+    /// Deprecate multiple contract versions in a single call.
+    ///
+    /// Each entry is processed independently and records either a success or
+    /// a failure in the returned [`router_common::BatchResult`]. Individual
+    /// entry failures do not make the whole call fail. Processing stops after
+    /// the first failed entry when `fail_fast` is `true`; otherwise, all
+    /// entries are attempted. The batch may contain at most
+    /// `MAX_BULK_BATCH_SIZE` entries.
+    ///
+    /// Result indices are zero-based positions in `entries`. A successful
+    /// entry marks its contract version as deprecated and stores its optional
+    /// reason.
+    ///
+    /// # Arguments
+    /// * `env` - The Soroban environment.
+    /// * `caller` - The address initiating the call; must be the admin.
+    /// * `entries` - Tuples of `(name, version, reason)` identifying the
+    ///   contract versions to deprecate. `reason` is an optional
+    ///   human-readable deprecation reason stored for that version.
+    /// * `fail_fast` - If `true`, stop processing after the first failed
+    ///   entry. If `false`, continue processing the remaining entries.
+    ///
+    /// # Returns
+    /// `Ok` with a [`router_common::BatchResult`]. Its `successes` list
+    /// contains the zero-based indices of successfully deprecated entries;
+    /// its `failures` list contains the zero-based indices and
+    /// [`router_common::BatchItemError`] for entries that could not be
+    /// deprecated. For example, a missing version or an already-deprecated
+    /// version is recorded as an item failure.
+    ///
+    /// # Errors
+    /// * [`RegistryError::Unauthorized`] — if `caller` is not the admin.
+    /// * [`RegistryError::BatchTooLarge`] — if `entries` contains more than
+    ///   `MAX_BULK_BATCH_SIZE` entries.
+    /// * [`RegistryError::NotInitialized`] — if the registry has not been
+    ///   initialized.
+    ///
+    /// These errors fail the whole call. By contrast, failures while
+    /// processing individual entries are returned in the `BatchResult` and
+    /// do not produce an outer error.
     pub fn deprecate_many(
         env: Env,
         caller: Address,
@@ -706,12 +775,6 @@ impl RouterRegistry {
     /// # Returns
     /// The [`Address`] of the current admin.
     ///
-    /// # Panics
-    /// * Panics if the contract has not been initialized.
-    ///
-    /// Note: This is a breaking change from the previous Result-based API.
-    /// Calling admin() on an uninitialized contract is considered a programming error
-    /// rather than a runtime condition, consistent with how similar getters work.
     /// # Errors
     /// * [`RegistryError::NotInitialized`] — if the contract has not been initialized.
     pub fn admin(env: Env) -> Result<Address, RegistryError> {
@@ -1032,6 +1095,12 @@ impl RouterRegistry {
     /// [`get_latest_with_constraint`](Self::get_latest_with_constraint).
     /// Any future change to "how we walk versions looking for a match" only
     /// needs to be made here.
+    ///
+    /// Performance invariant (issue #1001): the `matches` predicate must be
+    /// evaluated *before* the `DataKey::Entry` storage read below, so a
+    /// version the filter rules out costs no storage fetch at all — the
+    /// scan only pays for entries it actually intends to inspect for
+    /// deprecation. Do not reorder these two steps.
     fn latest_matching(
         env: &Env,
         name: &String,
@@ -1203,6 +1272,18 @@ mod tests {
         let (_, admin, client) = setup();
         let result = client.try_initialize(&admin);
         assert_eq!(result, Err(Ok(RegistryError::AlreadyInitialized)));
+    }
+
+    #[test]
+    fn test_register_before_initialize_returns_not_initialized() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register_contract(None, RouterRegistry);
+        let client = RouterRegistryClient::new(&env, &contract_id);
+        let name = String::from_str(&env, "oracle");
+        let addr = Address::generate(&env);
+        let result = client.try_register(&Address::generate(&env), &name, &addr, &1);
+        assert_eq!(result, Err(Ok(RegistryError::NotInitialized)));
     }
 
     #[test]
@@ -1378,6 +1459,18 @@ mod tests {
         let new_admin = Address::generate(&env);
         client.transfer_admin(&admin, &new_admin);
         assert_eq!(client.admin(), new_admin);
+    }
+
+    #[test]
+    fn test_old_admin_loses_access_after_transfer() {
+        let (env, admin, client) = setup();
+        let new_admin = Address::generate(&env);
+        client.transfer_admin(&admin, &new_admin);
+
+        let name = String::from_str(&env, "oracle");
+        let addr = Address::generate(&env);
+        let result = client.try_register(&admin, &name, &addr, &1);
+        assert_eq!(result, Err(Ok(RegistryError::Unauthorized)));
     }
 
     #[test]

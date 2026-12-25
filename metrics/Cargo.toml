@@ -28,6 +28,10 @@ serde_json = { version = "1.0.140" }
 # HTTP client (for RPC calls)
 reqwest = { version = "0.12.20", features = ["json", "rustls-tls"], default-features = false }
 
+# Stellar XDR types, to build the InvokeHostFunction envelopes sent to
+# simulateTransaction (pure Rust; no Soroban SDK or wasm toolchain needed)
+stellar-xdr = { version = "26.0.1", default-features = false, features = ["std", "curr", "base64"] }
+
 # Logging
 tracing = { version = "0.1.41" }
 tracing-subscriber = { version = "0.3.19", features = ["env-filter", "json"] }

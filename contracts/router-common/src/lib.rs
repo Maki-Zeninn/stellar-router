@@ -963,3 +963,15 @@ pub enum CommonDataKey {
 pub fn extend_instance_ttl(env: &Env, threshold: u32, extend_to: u32) {
     env.storage().instance().extend_ttl(threshold, extend_to);
 }
+
+// ── Issue #1738: Nested route groups — event constants ────────────────────────
+/// Event emitted when a route group is created.
+pub const EVENT_GROUP_CREATED: &str = "group_created";
+/// Event emitted when a route group is deleted.
+pub const EVENT_GROUP_DELETED: &str = "group_deleted";
+/// Event emitted when a route is added to a group.
+pub const EVENT_ROUTE_ADDED_TO_GROUP: &str = "route_added_to_group";
+/// Event emitted when a route is removed from a group.
+pub const EVENT_ROUTE_REMOVED_FROM_GROUP: &str = "route_removed_from_group";
+/// Event emitted when a group's parent is changed.
+pub const EVENT_GROUP_PARENT_CHANGED: &str = "group_parent_changed";
