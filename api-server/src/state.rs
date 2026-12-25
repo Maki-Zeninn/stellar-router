@@ -1,10 +1,13 @@
 use crate::rate_limit::RateLimiter;
 use dashmap::DashMap;
+use std::collections::HashMap;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,
 };
 use tokio::sync::{broadcast, Notify};
+use std::time::Duration;
+use tokio::sync::broadcast;
 
 use crate::{
     rpc::SorobanRpcClient,
@@ -18,8 +21,6 @@ pub const MAX_SUBSCRIPTIONS_PER_CONNECTION: usize = 100;
 #[derive(Clone)]
 pub struct AppState {
     pub rpc: SorobanRpcClient,
-    #[allow(dead_code)]
-    pub execution_contract_id: String,
     pub router_core_contract_id: String,
     pub rate_limiter: RateLimiter,
     pub tx_status_tx: broadcast::Sender<TransactionStatusEvent>,
@@ -35,16 +36,57 @@ pub struct AppState {
     /// Defaults to false to preserve case-sensitive matching.
     pub case_insensitive_routes: bool,
     pub registered_route_names: Arc<DashMap<String, ()>>,
+    /// Default timeout applied to request handlers.
+    pub handler_timeout: Duration,
+    /// Per-route timeout overrides keyed by route name.
+    pub route_timeouts: Arc<HashMap<String, Duration>>,
 }
 
 impl AppState {
     pub fn new(
+        rpc_url: String,
+        router_core_contract_id: String,
+        rate_limiter: RateLimiter,
+        rpc_timeout_secs: u64,
+        case_insensitive_routes: bool,
+    ) -> Self {
+        Self::new_with_timeouts(
+            rpc_url,
+            router_core_contract_id,
+            rate_limiter,
+            rpc_timeout_secs,
+            case_insensitive_routes,
+            Duration::from_secs(30),
+            HashMap::new(),
+        )
+    }
+
+    pub fn new_with_case_insensitive_routes(
+        rpc_url: String,
+        router_core_contract_id: String,
+        rate_limiter: RateLimiter,
+        rpc_timeout_secs: u64,
+        case_insensitive_routes: bool,
+    ) -> Self {
+        Self::new(
+            rpc_url,
+            execution_contract_id,
+            router_core_contract_id,
+            rate_limiter,
+            rpc_timeout_secs,
+            case_insensitive_routes,
+        )
+    }
+
+    pub fn new_with_timeouts(
         rpc_url: String,
         execution_contract_id: String,
         router_core_contract_id: String,
         rate_limiter: RateLimiter,
         rpc_timeout_secs: u64,
         case_insensitive_routes: bool,
+        handler_timeout: Duration,
+        route_timeouts: HashMap<String, Duration>,
     ) -> Self {
         let (tx_status_tx, _) = broadcast::channel(1000);
         Self {
@@ -54,7 +96,6 @@ impl AppState {
                 rpc_timeout_secs,
             ),
 
-            execution_contract_id,
             router_core_contract_id,
             rate_limiter,
             tx_status_tx,
@@ -65,6 +106,8 @@ impl AppState {
             transforms: TransformRegistry::new(),
             case_insensitive_routes,
             registered_route_names: Arc::new(DashMap::new()),
+            handler_timeout,
+            route_timeouts: Arc::new(route_timeouts),
         }
     }
 

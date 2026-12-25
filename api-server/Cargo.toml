@@ -11,6 +11,10 @@ description = "API server for stellar-router with transaction simulation and Web
 name = "router-api-server"
 path = "src/main.rs"
 
+[[bin]]
+name = "route-debug"
+path = "src/bin/route_debug.rs"
+
 [dependencies]
 axum = { version = "0.8.4", features = ["tokio", "ws"] }
 tokio = { version = "1.45.1", features = ["full"] }
@@ -25,7 +29,7 @@ dashmap = { version = "6.1.0" }
 futures-util = { version = "0.3.31" }
 clap = { version = "4.5.40", features = ["derive", "env"] }
 async-trait = { version = "0.1.88" }
-tower-http = { version = "0.6.6", features = ["cors"] }
+tower-http = { version = "0.6.6", features = ["cors", "normalize-path"] }
 uuid = { version = "1.16.0", features = ["v4"] }
 utoipa = { version = "5.3.1", features = ["axum_extras", "preserve_order"] }
 utoipa-swagger-ui = { version = "9.0.0", features = ["axum"] }
@@ -36,3 +40,8 @@ regex = "1.12.4"
 tower = { version = "0.5.2", features = ["util"] }
 tokio = { version = "1.45.1", features = ["full"] }
 futures-util = { version = "0.3.31" }
+criterion = { version = "0.5", features = ["html_reports"] }
+
+[[bench]]
+name = "route_matching"
+harness = false
