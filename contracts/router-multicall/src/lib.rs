@@ -217,6 +217,14 @@ impl RouterMulticall {
         Ok(())
     }
 
+    fn abort(
+        env: &Env,
+        error: MulticallError,
+    ) -> Result<router_common::BatchCallResult, MulticallError> {
+        env.storage().instance().remove(&DataKey::Executing);
+        Err(error)
+    }
+
     /// Execute a batch of calls. Returns a summary of results.
     ///
     /// **Access Control:** This function can be called by ANY authenticated
@@ -309,19 +317,16 @@ impl RouterMulticall {
         let max: u32 = match env.storage().instance().get(&DataKey::MaxBatchSize) {
             Some(v) => v,
             None => {
-                env.storage().instance().remove(&DataKey::Executing);
-                return Err(MulticallError::NotInitialized);
+                return Self::abort(&env, MulticallError::NotInitialized);
             }
         };
 
         if calls.is_empty() {
-            env.storage().instance().remove(&DataKey::Executing);
-            return Err(MulticallError::EmptyBatch);
+            return Self::abort(&env, MulticallError::EmptyBatch);
         }
 
         if calls.len() > max {
-            env.storage().instance().remove(&DataKey::Executing);
-            return Err(MulticallError::BatchTooLarge);
+            return Self::abort(&env, MulticallError::BatchTooLarge);
         }
 
         // Pre-flight checks: validate args length and check declared cumulative instruction budgets.
@@ -334,21 +339,18 @@ impl RouterMulticall {
         let mut cumulative: u64 = 0;
         for call in calls.iter() {
             if call.args.len() > MAX_ARGS_PER_CALL {
-                env.storage().instance().remove(&DataKey::Executing);
-                return Err(MulticallError::ArgsTooLarge);
+                return Self::abort(&env, MulticallError::ArgsTooLarge);
             }
             if let Some(gas_limit) = max_total_gas {
                 match call.instruction_budget {
                     Some(budget) => {
                         cumulative = cumulative.saturating_add(budget);
                         if cumulative > gas_limit {
-                            env.storage().instance().remove(&DataKey::Executing);
-                            return Err(MulticallError::GasLimitExceeded);
+                            return Self::abort(&env, MulticallError::GasLimitExceeded);
                         }
                     }
                     None => {
-                        env.storage().instance().remove(&DataKey::Executing);
-                        return Err(MulticallError::InvalidConfig);
+                        return Self::abort(&env, MulticallError::InvalidConfig);
                     }
                 }
             }
@@ -426,8 +428,7 @@ impl RouterMulticall {
                     // (nor would the `call_result` events already published
                     // for earlier calls in this batch). See
                     // `MulticallError::RequiredCallFailed`'s doc comment.
-                    env.storage().instance().remove(&DataKey::Executing);
-                    return Err(MulticallError::RequiredCallFailed);
+                    return Self::abort(&env, MulticallError::RequiredCallFailed);
                 }
                 if fail_fast {
                     // Count this processed call, then exit the loop so the

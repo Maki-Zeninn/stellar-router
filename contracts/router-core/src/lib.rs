@@ -728,7 +728,7 @@ impl RouterCore {
         Self::remove_aliases_for_route(&env, &name);
 
         // Removing a route may invalidate the cached best route; refresh it.
-        Self::recompute_best_route(&env);
+        scoring::recompute_best_route(&env);
 
         env.events().publish(
             (Symbol::new(&env, router_common::EVENT_ROUTE_REMOVED),),
@@ -969,7 +969,7 @@ impl RouterCore {
         }
 
         // Removing routes may invalidate the cached best route; refresh it once.
-        Self::recompute_best_route(&env);
+        scoring::recompute_best_route(&env);
 
         Ok(result)
     }
@@ -1153,7 +1153,7 @@ impl RouterCore {
         );
 
         // Pause state affects best-route eligibility; refresh the cache.
-        Self::recompute_best_route(&env);
+        scoring::recompute_best_route(&env);
 
         Ok(())
     }
@@ -2170,7 +2170,7 @@ impl RouterCore {
         );
 
         // Re-rank routes using the new weights.
-        Self::recompute_best_route(&env);
+        scoring::recompute_best_route(&env);
 
         env.events().publish(
             (Symbol::new(&env, "scoring_weights_updated"),),
@@ -2233,7 +2233,7 @@ impl RouterCore {
             ),
         );
 
-        Self::recompute_best_route(&env);
+        scoring::recompute_best_route(&env);
 
         Ok(())
     }
@@ -2279,7 +2279,7 @@ impl RouterCore {
             );
         }
 
-        Self::recompute_best_route(&env);
+        scoring::recompute_best_route(&env);
 
         Ok(())
     }
@@ -2294,8 +2294,9 @@ impl RouterCore {
 
     /// Select the best route from a list of candidates.
     ///
-    /// Evaluates each candidate route using a composite score:
-    /// `liquidity_score + reliability_score - fee_bps / 10`
+    /// Evaluates each candidate route using the configured composite score:
+    /// `liquidity_weight * liquidity_score + reliability_weight * reliability_score
+    /// - fee_bps / fee_divisor`. Defaults to `(1, 1, 10)` when no weights are set.
     ///
     /// Routes that are paused, expired, or have no score are skipped. Returns the name
     /// of the highest-scoring available route, or `fallback_name` if no
@@ -2331,6 +2332,7 @@ impl RouterCore {
 
         let mut best_name: Option<String> = None;
         let mut best_score: i64 = i64::MIN;
+        let weights = Self::scoring_weights_internal(&env);
 
         for name in candidates.iter() {
             // Skip paused or expired routes
@@ -2350,11 +2352,9 @@ impl RouterCore {
                     None => continue,
                 };
 
-            // Composite score: liquidity + reliability - fee_bps/10
-            let composite = (score.liquidity_score as i64)
-                .checked_add(score.reliability_score as i64)
-                .unwrap()
-                - (score.fee_bps as i64 / 10);
+            let composite = weights.liquidity_weight * (score.liquidity_score as i64)
+                + weights.reliability_weight * (score.reliability_score as i64)
+                - (score.fee_bps as i64 / weights.fee_divisor);
 
             if composite > best_score {
                 best_score = composite;
@@ -2574,65 +2574,6 @@ impl RouterCore {
         stack.pop_back();
 
         Ok(())
-    }
-
-    /// Recompute and cache the highest-scoring, non-paused route.
-    ///
-    /// Performs a single O(n) scan over all routes and stores the winner under
-    /// [`DataKey::BestRoute`] (or removes the key when no scored, non-paused
-    /// route exists). This is called only from write paths that can change the
-    /// outcome ΓÇö scoring, pausing, and route removal ΓÇö so that the hot
-    /// [`resolve`] path can read the result in O(1).
-    fn recompute_best_route(env: &Env) {
-        let names = Self::get_route_names(env);
-        let mut best_name: Option<String> = None;
-        let mut best_score: i64 = i64::MIN;
-
-        // Load configurable weights (falls back to defaults when not set).
-        let weights = Self::scoring_weights_internal(env);
-
-        for name in names.iter() {
-            // Skip missing or paused routes
-            match env
-                .storage()
-                .instance()
-                .get::<DataKey, RouteEntry>(&DataKey::Route(name.clone()))
-            {
-                Some(e) if !e.paused => {}
-                _ => continue,
-            }
-
-            // Skip routes without a score
-            let score: RouteScore =
-                match env.storage().instance().get(&DataKey::Score(name.clone())) {
-                    Some(s) => s,
-                    None => continue,
-                };
-
-            // Composite score using configurable weights:
-            //   liquidity_weight * liquidity_score
-            // + reliability_weight * reliability_score
-            // - fee_bps / fee_divisor
-            let composite = weights.liquidity_weight * (score.liquidity_score as i64)
-                + weights.reliability_weight * (score.reliability_score as i64)
-                - (score.fee_bps as i64 / weights.fee_divisor);
-
-            if composite > best_score {
-                best_score = composite;
-                best_name = Some(name.clone());
-            }
-        }
-
-        match best_name {
-            Some(name) => {
-                env.storage().instance().set(&DataKey::BestRoute, &name);
-                env.events().publish(
-                    (Symbol::new(env, router_common::EVENT_BEST_ROUTE_SELECTED),),
-                    (name, best_score),
-                );
-            }
-            None => env.storage().instance().remove(&DataKey::BestRoute),
-        }
     }
 
     /// Return the active [`ScoringWeights`], falling back to safe defaults
