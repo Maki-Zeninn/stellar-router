@@ -1,10 +1,13 @@
 use axum::{
     extract::{Path, State},
+    http::{header, HeaderMap, HeaderValue, Method, StatusCode},
+    extract::{Path, Query, State},
     http::{header, HeaderValue, StatusCode},
     http::{HeaderMap, HeaderValue, Method, StatusCode},
     response::IntoResponse,
     Json,
 };
+use serde::Deserialize;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::{error, info};
 
@@ -164,13 +167,38 @@ pub async fn simulate(
         }
     };
 
+    let mut message = if breakdown.would_succeed {
+        "Simulation successful".to_string()
+    } else {
+        "Simulation indicates transaction would fail".to_string()
+    };
+
+    // Consume `route_details` when supplied: if the caller provided
+    // `expected_outputs`, sanity-check them against the simulated result and
+    // surface any mismatch in the response message.
+    if let Some(details) = &req.route_details {
+        if let Some(expected_outputs) = &details.expected_outputs {
+            let actual_outputs = breakdown
+                .diagnostics
+                .as_ref()
+                .map(|d| d.to_string())
+                .unwrap_or_default();
+            let expected = expected_outputs.join(", ");
+            if !expected_outputs.is_empty() && expected != actual_outputs {
+                message = format!(
+                    "{message} (route_details mismatch: expected [{expected}], got [{actual_outputs}])"
+                );
+            }
+        }
+    }
+
     if let Some(id) = &tx_id {
-        let (status, message) = if breakdown.would_succeed {
+        let (status, status_message) = if breakdown.would_succeed {
             (TransactionStatus::Confirmed, "simulation successful")
         } else {
             (TransactionStatus::Failed, "simulation indicates transaction would fail")
         };
-        state.broadcast_status(status_event(id, status, message));
+        state.broadcast_status(status_event(id, status, status_message));
     }
 
     Ok(Json(SimulateResponse {
@@ -182,6 +210,7 @@ pub async fn simulate(
             surge_multiplier: breakdown.surge_multiplier,
             high_load: breakdown.high_load,
             fee_estimated: breakdown.fee_estimated,
+            simulated: breakdown.simulated,
         },
         simulation: SimulationDetail {
             target: req.target,
@@ -189,11 +218,7 @@ pub async fn simulate(
             would_succeed: breakdown.would_succeed,
             diagnostics: breakdown.diagnostics,
         },
-        message: if breakdown.would_succeed {
-            "Simulation successful".to_string()
-        } else {
-            "Simulation indicates transaction would fail".to_string()
-        },
+        message,
     }))
 }
 
@@ -430,6 +455,21 @@ fn normalize_route_name(name: &str) -> String {
         .join("/")
 }
 
+/// Custom 404 handler, registered as the router fallback (Issue #1734).
+///
+/// Every request that matches no route, including paths under a nested
+/// group, gets a structured `NOT_FOUND` error body instead of axum's empty
+/// default 404.
+pub async fn not_found() -> impl IntoResponse {
+    (
+        StatusCode::NOT_FOUND,
+        Json(ErrorResponse::new(
+            ErrorCode::NotFound,
+            "No route matches the request path",
+        )),
+    )
+}
+
 /// Handles CORS preflight (`OPTIONS`) requests for API routes.
 ///
 /// Returns the appropriate CORS headers so browsers can complete preflight
@@ -561,9 +601,45 @@ mod route_name_tests {
     }
 }
 
+/// Query parameters accepted by `GET /routes` (Issue #1729).
+///
+/// Parsed with axum's `Query` extractor, which follows
+/// `application/x-www-form-urlencoded`: the string is split on `&` and `=`
+/// first, then each name and value is percent-decoded and `+` is read as a
+/// space. So `q=hello%20world` is `hello world`, and an encoded `%26`, `%3D`
+/// or `%25` stays part of the value as `&`, `=` or `%`.
+#[derive(Debug, Default, Deserialize)]
+pub struct RouteListQuery {
+    /// Only return routes whose name contains this text.
+    pub q: Option<String>,
+}
+
+/// Keeps the routes whose name contains `q` (all routes when `q` is absent
+/// or empty). With case-insensitive routing, `q` is lowercased to match the
+/// lowercased route names.
+fn filter_routes(routes: Vec<String>, q: Option<&str>, case_insensitive: bool) -> Vec<String> {
+    match q {
+        None | Some("") => routes,
+        Some(q) => {
+            let q = if case_insensitive {
+                q.to_ascii_lowercase()
+            } else {
+                q.to_string()
+            };
+            routes
+                .into_iter()
+                .filter(|route| route.contains(&q))
+                .collect()
+        }
+    }
+}
+
 #[utoipa::path(
     get,
     path = "/routes",
+    params(
+        ("q" = Option<String>, Query, description = "Only return routes whose name contains this text (percent-decoded)"),
+    ),
     responses(
         (status = 200, description = "List of routes", body = RouteListResponse),
         (status = 503, description = "Router core contract not configured", body = ErrorResponse),
@@ -573,9 +649,11 @@ mod route_name_tests {
 /// GET /routes
 ///
 /// Calls `get_all_routes` on the router-core contract via Soroban RPC and
-/// returns the list of registered route names as JSON.
+/// returns the list of registered route names as JSON, optionally filtered
+/// by `?q=` (see [`RouteListQuery`]).
 pub async fn list_routes(
     State(state): State<AppState>,
+    Query(query): Query<RouteListQuery>,
 ) -> Result<Json<RouteListResponse>, (StatusCode, Json<ErrorResponse>)> {
     if state.router_core_contract_id.is_empty() {
         return Err((
@@ -607,7 +685,65 @@ pub async fn list_routes(
     } else {
         routes
     };
+    let routes = filter_routes(routes, query.q.as_deref(), state.case_insensitive_routes);
 
     info!("Returning {} routes", routes.len());
     Ok(Json(RouteListResponse { routes }))
+}
+
+#[cfg(test)]
+mod query_param_tests {
+    use super::{filter_routes, RouteListQuery};
+    use axum::{extract::Query, http::Uri};
+
+    fn q(uri: &str) -> Option<String> {
+        let uri: Uri = uri.parse().unwrap();
+        Query::<RouteListQuery>::try_from_uri(&uri).unwrap().0.q
+    }
+
+    #[test]
+    fn query_values_are_percent_decoded() {
+        assert_eq!(
+            q("/routes?q=hello%20world&filter=active").as_deref(),
+            Some("hello world")
+        );
+        assert_eq!(q("/routes?q=hello+world").as_deref(), Some("hello world"));
+        assert_eq!(q("/routes?q=a%2Bb").as_deref(), Some("a+b"));
+    }
+
+    #[test]
+    fn encoded_separators_stay_in_the_value() {
+        assert_eq!(q("/routes?q=a%26b%3Dc%25d&x=1").as_deref(), Some("a&b=c%d"));
+        assert_eq!(
+            q("/routes?filter=active&q=dex%2Fv1").as_deref(),
+            Some("dex/v1")
+        );
+        assert_eq!(q("/routes?q=caf%C3%A9").as_deref(), Some("caf\u{e9}"));
+    }
+
+    #[test]
+    fn missing_query_means_no_filter() {
+        assert_eq!(q("/routes"), None);
+        assert_eq!(q("/routes?filter=active"), None);
+    }
+
+    #[test]
+    fn filter_routes_matches_substrings() {
+        let routes = vec![
+            "dex/v1".to_string(),
+            "dex/v2".to_string(),
+            "bridge".to_string(),
+        ];
+        assert_eq!(filter_routes(routes.clone(), None, false), routes);
+        assert_eq!(filter_routes(routes.clone(), Some(""), false), routes);
+        assert_eq!(
+            filter_routes(routes.clone(), Some("dex"), false),
+            vec!["dex/v1", "dex/v2"]
+        );
+        assert_eq!(
+            filter_routes(routes.clone(), Some("DEX"), true),
+            vec!["dex/v1", "dex/v2"]
+        );
+        assert!(filter_routes(routes, Some("DEX"), false).is_empty());
+    }
 }

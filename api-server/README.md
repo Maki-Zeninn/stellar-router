@@ -133,6 +133,22 @@ docker run -p 8080:8080 \
 | `/simulate` | POST | Simulate transaction |
 | `/ws` | GET | WebSocket connection for status tracking |
 
+### Route parameters
+
+Parameter names may contain hyphens, e.g. `/users/{user-id}` (Issue #1733).
+`Path<String>` reads a single parameter by position, and
+`Path<HashMap<String, String>>` keys each value by its exact name
+(`params["user-id"]`). To read hyphenated names into a struct, rename the
+field, because a Rust field `user_id` does not match the name `user-id`:
+
+```rust
+#[derive(serde::Deserialize)]
+struct UserPath {
+    #[serde(rename = "user-id")]
+    user_id: String,
+}
+```
+
 ## Reconnection Handling
 
 The WebSocket client should implement automatic reconnection with exponential backoff:

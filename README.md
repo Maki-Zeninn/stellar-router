@@ -374,7 +374,7 @@ export ROUTER_REGISTRY_CONTRACT_ID="<your-registry-contract-id>"
 cargo run --release
 
 # Or use Docker Compose (includes Prometheus + Grafana)
-docker-compose up -d
+docker compose up -d
 ```
 
 See [`metrics/README.md`](metrics/README.md) for full deployment instructions.
@@ -501,6 +501,33 @@ but uses test tokens with no real value, so you can deploy and iterate freely wi
 any cost. You can fund a testnet account using the
 [Stellar Friendbot](https://developers.stellar.org/docs/learn/fundamentals/networks).
 Only move to **mainnet** when your contracts are fully tested and audited.
+
+## API Server
+
+```bash
+cd api-server
+cargo run --bin router-api-server -- \
+  --rpc-url https://soroban-testnet.stellar.org \
+  --execution-contract-id <EXECUTION_CONTRACT_ID> \
+  --router-core-contract-id <ROUTER_CORE_CONTRACT_ID>
+```
+
+- `HANDLER_TIMEOUT_SECS` (default `30`): global handler timeout (returns `504`).
+- `ROUTE_TIMEOUTS`: per-route overrides for `GET /routes/:name`, e.g. `dex=5,health=1`.
+- `CASE_INSENSITIVE_ROUTES=true`: enable case-insensitive route matching.
+
+### Route debug CLI
+
+```bash
+cd api-server
+cargo run --bin route-debug -- --api-url http://127.0.0.1:8080 list
+cargo run --bin route-debug -- --api-url http://127.0.0.1:8080 show dex
+cargo run --bin route-debug -- match "//files/my%20file.txt" --pattern "/files/{name}"
+```
+
+### Migration guide
+
+See [`docs/migration-v0-to-v1.md`](docs/migration-v0-to-v1.md) for upgrading from v0.x to v1.0.
 
 ## License
 
