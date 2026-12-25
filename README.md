@@ -323,7 +323,7 @@ export ROUTER_REGISTRY_CONTRACT_ID="<your-registry-contract-id>"
 cargo run --release
 
 # Or use Docker Compose (includes Prometheus + Grafana)
-docker-compose up -d
+docker compose up -d
 ```
 
 See [`metrics/README.md`](metrics/README.md) for full deployment instructions.

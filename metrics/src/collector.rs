@@ -12,8 +12,8 @@
 //!
 //! - `router-core`: `total_routed()`, `is_paused()`, `get_all_routes()`
 //!   + `get_route(name)` for each route
-//! - `router-middleware`: `total_calls()`, `get_configured_routes()`
-//!   + `circuit_breaker_state(route)` for each route
+//! - `router-middleware`: `get_total_calls()`, `get_configured_routes()`
+//!   + `get_circuit_breaker_state(route)` for each route
 //! - `router-registry`: `get_all_names()` (total count)
 //!
 //! Each contract scrape is timed and any error increments the
@@ -226,7 +226,7 @@ impl Collector {
         info!(contract_id, "scraping router-middleware");
 
         // 1. total_calls
-        let total_calls = client.call_u64(contract_id, "total_calls").await?;
+        let total_calls = client.call_u64(contract_id, "get_total_calls").await?;
         self.metrics
             .middleware_total_calls
             .with_label_values(&[contract_id])
@@ -242,7 +242,7 @@ impl Collector {
                 let cb_result = client
                     .simulate_invoke(
                         contract_id,
-                        "circuit_breaker_state",
+                        "get_circuit_breaker_state",
                         vec![encode_string_arg(&route)],
                     )
                     .await;
@@ -615,7 +615,7 @@ mod tests {
         let (collector, metrics) = make_collector("", "MW_ID", "");
 
         let mock = MockRpcClient::new()
-            .with_u64("MW_ID", "total_calls", 7)
+            .with_u64("MW_ID", "get_total_calls", 7)
             .with_string_vec("MW_ID", "get_configured_routes", vec![]);
 
         let ok = collector.scrape_all(&mock).await;
@@ -677,11 +677,11 @@ mod tests {
                 "get_route",
                 json!({ "results": [{ "retval": { "paused": false } }] }),
             )
-            .with_u64("MW_ID", "total_calls", 50)
+            .with_u64("MW_ID", "get_total_calls", 50)
             .with_string_vec("MW_ID", "get_configured_routes", vec!["oracle".to_string()])
             .with_simulate(
                 "MW_ID",
-                "circuit_breaker_state",
+                "get_circuit_breaker_state",
                 json!({
                     "results": [{
                         "retval": {
@@ -982,5 +982,55 @@ mod tests {
             }]
         });
         assert_eq!(extract_circuit_breaker_state(&val), (true, u32::MAX));
+    }
+
+    /// Contract functions the collector invokes, with the source of the
+    /// contract that must export each one (#1564).
+    const CALLED_FUNCTIONS: &[(&str, &str, &[&str])] = &[
+        (
+            "router-core",
+            include_str!("../../contracts/router-core/src/lib.rs"),
+            &["total_routed", "is_paused", "get_all_routes", "get_route"],
+        ),
+        (
+            "router-middleware",
+            include_str!("../../contracts/router-middleware/src/lib.rs"),
+            &[
+                "get_total_calls",
+                "get_configured_routes",
+                "get_circuit_breaker_state",
+            ],
+        ),
+        (
+            "router-registry",
+            include_str!("../../contracts/router-registry/src/lib.rs"),
+            &["get_all_names"],
+        ),
+        (
+            "router-execution",
+            include_str!("../../contracts/router-execution/src/lib.rs"),
+            &["stats", "max_retries"],
+        ),
+    ];
+
+    #[test]
+    fn test_collector_function_names_match_contract_pub_fns() {
+        // Ignore whitespace so calls split across lines still match.
+        let collector_src: String = include_str!("collector.rs")
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        for (contract, contract_src, functions) in CALLED_FUNCTIONS {
+            for function in *functions {
+                assert!(
+                    contract_src.contains(&format!("pub fn {function}(")),
+                    "{contract} has no `pub fn {function}`"
+                );
+                assert!(
+                    collector_src.contains(&format!("contract_id,\"{function}\"")),
+                    "collector no longer calls `{function}` on {contract}"
+                );
+            }
+        }
     }
 }
