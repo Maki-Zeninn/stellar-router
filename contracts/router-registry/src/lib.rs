@@ -1710,6 +1710,26 @@ mod tests {
     }
 
     #[test]
+    fn test_deprecate_many_fail_fast_stops_early() {
+        let (env, admin, client) = setup();
+        let name = String::from_str(&env, "oracle");
+        let (a1, a2) = (Address::generate(&env), Address::generate(&env));
+        client.register(&admin, &name, &a1, &1);
+        client.register(&admin, &name, &a2, &2);
+
+        let entries = vec![
+            &env,
+            (name.clone(), 99u32, None), // fails: VersionNotFound
+            (name.clone(), 1u32, None),  // would succeed, but should never run
+        ];
+        let result = client.deprecate_many(&admin, &entries, &true);
+        assert_eq!(result.successes.len(), 0);
+        assert_eq!(result.failures.len(), 1);
+        // version 1 must remain non-deprecated since processing stopped at index 0
+        assert!(!client.get(&name, &1).deprecated);
+    }
+
+    #[test]
     fn test_bulk_register_all_succeed() {
         let (env, admin, client) = setup();
         let name = String::from_str(&env, "oracle");

@@ -16,7 +16,7 @@ use crate::{
     types::{SubscribeMessage, TransactionStatusEvent},
 };
 
-const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+pub(crate) const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const PING_INTERVAL: Duration = Duration::from_secs(30);
 pub(crate) const MAX_WS_MESSAGE_SIZE: usize = 4 * 1024;
 pub(crate) const MAX_WS_FRAME_SIZE: usize = 4 * 1024;
