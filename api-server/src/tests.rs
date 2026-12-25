@@ -1752,6 +1752,45 @@ fn test_route_constraint_validation_error_code_is_validation_error() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+// ── Issue #1725: per-route rate limiting ──────────────────────────────────────
+
+/// A route with its own cap is rejected with 429 once that cap is used up,
+/// while other routes keep working under the global limit.
+#[tokio::test]
+async fn test_route_rate_limit_caps_only_its_route() {
+    let rate_limiter = RateLimiter::new(RateLimitConfig::default()).with_route_limit("/health", 2);
+    let state = AppState::new(
+        "http://localhost:1".to_string(),
+        "".to_string(),
+        "".to_string(),
+        rate_limiter,
+        10,
+        false,
+    );
+    let app = crate::build_app(state, &[]);
+
+    let get = |uri: &'static str| {
+        let app = app.clone();
+        async move {
+            app.oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap()
+        }
+    };
+
+    for _ in 0..2 {
+        let resp = get("/health").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers()["x-rate-limit-limit"], "2");
+    }
+    let limited = get("/health").await;
+    assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(limited.headers()["x-rate-limit-limit"], "2");
+    assert!(limited.headers().contains_key("retry-after"));
+
+    let other = get("/openapi.json").await;
+    assert_eq!(other.status(), StatusCode::OK);
+    assert_eq!(other.headers()["x-rate-limit-limit"], "100");
 // ── Issue #1731: nested route-group prefixes must concatenate ────────────────
 
 #[test]
