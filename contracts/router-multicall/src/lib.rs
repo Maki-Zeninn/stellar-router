@@ -217,6 +217,14 @@ impl RouterMulticall {
         Ok(())
     }
 
+    fn abort(
+        env: &Env,
+        error: MulticallError,
+    ) -> Result<router_common::BatchCallResult, MulticallError> {
+        env.storage().instance().remove(&DataKey::Executing);
+        Err(error)
+    }
+
     /// Execute a batch of calls. Returns a summary of results.
     ///
     /// **Access Control:** This function can be called by ANY authenticated
@@ -309,19 +317,16 @@ impl RouterMulticall {
         let max: u32 = match env.storage().instance().get(&DataKey::MaxBatchSize) {
             Some(v) => v,
             None => {
-                env.storage().instance().remove(&DataKey::Executing);
-                return Err(MulticallError::NotInitialized);
+                return Self::abort(&env, MulticallError::NotInitialized);
             }
         };
 
         if calls.is_empty() {
-            env.storage().instance().remove(&DataKey::Executing);
-            return Err(MulticallError::EmptyBatch);
+            return Self::abort(&env, MulticallError::EmptyBatch);
         }
 
         if calls.len() > max {
-            env.storage().instance().remove(&DataKey::Executing);
-            return Err(MulticallError::BatchTooLarge);
+            return Self::abort(&env, MulticallError::BatchTooLarge);
         }
 
         // Pre-flight checks: validate args length and check declared cumulative instruction budgets.
@@ -334,21 +339,18 @@ impl RouterMulticall {
         let mut cumulative: u64 = 0;
         for call in calls.iter() {
             if call.args.len() > MAX_ARGS_PER_CALL {
-                env.storage().instance().remove(&DataKey::Executing);
-                return Err(MulticallError::ArgsTooLarge);
+                return Self::abort(&env, MulticallError::ArgsTooLarge);
             }
             if let Some(gas_limit) = max_total_gas {
                 match call.instruction_budget {
                     Some(budget) => {
                         cumulative = cumulative.saturating_add(budget);
                         if cumulative > gas_limit {
-                            env.storage().instance().remove(&DataKey::Executing);
-                            return Err(MulticallError::GasLimitExceeded);
+                            return Self::abort(&env, MulticallError::GasLimitExceeded);
                         }
                     }
                     None => {
-                        env.storage().instance().remove(&DataKey::Executing);
-                        return Err(MulticallError::InvalidConfig);
+                        return Self::abort(&env, MulticallError::InvalidConfig);
                     }
                 }
             }
@@ -426,8 +428,7 @@ impl RouterMulticall {
                     // (nor would the `call_result` events already published
                     // for earlier calls in this batch). See
                     // `MulticallError::RequiredCallFailed`'s doc comment.
-                    env.storage().instance().remove(&DataKey::Executing);
-                    return Err(MulticallError::RequiredCallFailed);
+                    return Self::abort(&env, MulticallError::RequiredCallFailed);
                 }
                 if fail_fast {
                     // Count this processed call, then exit the loop so the
@@ -779,6 +780,24 @@ mod tests {
         let (_, _, client) = setup();
         assert_eq!(client.max_batch_size(), 10);
         assert_eq!(client.total_batches(), 0);
+    }
+
+    #[test]
+    fn test_max_batch_size_not_initialized_fails() {
+        let env = Env::default();
+        let contract_id = env.register_contract(None, RouterMulticall);
+        let client = RouterMulticallClient::new(&env, &contract_id);
+
+        assert_eq!(client.try_max_batch_size(), Err(Ok(MulticallError::NotInitialized)));
+    }
+
+    #[test]
+    fn test_admin_not_initialized_fails() {
+        let env = Env::default();
+        let contract_id = env.register_contract(None, RouterMulticall);
+        let client = RouterMulticallClient::new(&env, &contract_id);
+
+        assert_eq!(client.try_admin(), Err(Ok(MulticallError::NotInitialized)));
     }
 
     #[test]
@@ -1204,6 +1223,33 @@ mod tests {
 
         assert!(client.get_batch_result(&0u64, &0u32).is_none());
         assert_eq!(client.get_batch_results(&0u64).len(), 0);
+    }
+
+    /// Issue #1033: stored batch results stay bounded while the newest results remain available.
+    #[test]
+    fn test_pruning_removes_oldest_batch_results() {
+        let (env, admin, client) = setup();
+        client.set_max_batch_size(&admin, &1);
+        let mock_id = env.register_contract(None, MockContract);
+        let caller = Address::generate(&env);
+
+        let mut calls = Vec::new(&env);
+        calls.push_back(CallDescriptor {
+            target: mock_id,
+            function: Symbol::new(&env, "success"),
+            required: false,
+            instruction_budget: None,
+            args: Vec::new(&env),
+        });
+
+        for _ in 0..=MAX_STORED_BATCHES {
+            client.execute_batch(&caller, &calls, &false, &true, &false, &None);
+        }
+
+        assert!(client.get_batch_result(&0u64, &0u32).is_none());
+        assert!(client
+            .get_batch_result(&MAX_STORED_BATCHES, &0u32)
+            .is_some());
     }
 
     #[test]
@@ -2039,6 +2085,42 @@ mod tests {
         let summary = result.unwrap().unwrap();
         assert_eq!(summary.successes.len(), 2);
         assert_eq!(client.total_batches(), 1);
+    }
+
+    #[test]
+    fn test_args_too_large_fails() {
+        let (env, _admin, client) = setup();
+        let mock_id = env.register_contract(None, MockContract);
+        let caller = Address::generate(&env);
+
+        let mut args = Vec::new(&env);
+        for i in 0..21u32 {
+            args.push_back(i.into_val(&env));
+        }
+
+        let mut calls = Vec::new(&env);
+        calls.push_back(CallDescriptor {
+            target: mock_id.clone(),
+            function: Symbol::new(&env, "success"),
+            required: true,
+            instruction_budget: None,
+            args,
+        });
+
+        let result = client.try_execute_batch(&caller, &calls, &false, &false, &false, &None);
+        assert_eq!(result, Err(Ok(MulticallError::ArgsTooLarge)));
+
+        // Reentrancy guard must be cleared — a subsequent valid call should succeed.
+        let mut ok_calls = Vec::new(&env);
+        ok_calls.push_back(CallDescriptor {
+            target: mock_id,
+            function: Symbol::new(&env, "success"),
+            required: true,
+            instruction_budget: None,
+            args: Vec::new(&env),
+        });
+        let second = client.try_execute_batch(&caller, &ok_calls, &false, &false, &false, &None);
+        assert!(second.is_ok());
     }
 
     #[test]
