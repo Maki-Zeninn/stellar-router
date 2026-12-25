@@ -1296,9 +1296,10 @@ fn uuid_constraint_app() -> Router {
     Router::new().route(
         "/items/{id}",
         get(|axum::extract::Path(id): axum::extract::Path<String>| async move {
-            match uuid::Uuid::parse_str(&id) {
-                Ok(_) => (StatusCode::OK, "ok"),
-                Err(_) => (StatusCode::BAD_REQUEST, "invalid uuid"),
+            if crate::is_valid_uuid_param(&id) {
+                (StatusCode::OK, "ok")
+            } else {
+                (StatusCode::BAD_REQUEST, "invalid uuid")
             }
         }),
     )
@@ -1357,6 +1358,57 @@ async fn test_uuid_constraint_accepts_valid_uuid() {
         .oneshot(
             Request::builder()
                 .uri("/items/550e8400-e29b-41d4-a716-446655440000")
+// ── Issue #1730: UUID constraints must accept every valid UUID format ────────
+
+#[test]
+fn test_uuid_param_accepts_all_valid_formats() {
+    use crate::is_valid_uuid_param;
+
+    for valid in [
+        "550e8400-e29b-41d4-a716-446655440000",
+        "550E8400-E29B-41D4-A716-446655440000",
+        "550E8400-e29b-41D4-a716-446655440000",
+        "{550e8400-e29b-41d4-a716-446655440000}",
+        "{550E8400-E29B-41D4-A716-446655440000}",
+        "550e8400e29b41d4a716446655440000",
+        "urn:uuid:550e8400-e29b-41d4-a716-446655440000",
+    ] {
+        assert!(is_valid_uuid_param(valid), "{valid:?} must be accepted");
+    }
+    for invalid in [
+        "",
+        "not-a-uuid",
+        "550e8400-e29b-41d4-a716",
+        "{550e8400-e29b-41d4-a716-446655440000",
+        " 550e8400-e29b-41d4-a716-446655440000",
+        "zzzzzzzz-zzzz-zzzz-zzzz-zzzzzzzzzzzz",
+    ] {
+        assert!(!is_valid_uuid_param(invalid), "{invalid:?} must be rejected");
+    }
+}
+
+#[tokio::test]
+async fn test_uuid_constraint_accepts_uppercase_and_braced_uuids() {
+    let app = uuid_constraint_app();
+    for valid in [
+        "550E8400-E29B-41D4-A716-446655440000",
+        "%7B550e8400-e29b-41d4-a716-446655440000%7D",
+        "%7B550E8400-E29B-41D4-A716-446655440000%7D",
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/items/{valid}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{valid:?} must be accepted");
+    }
+}
+
 // ── Issue #1779: duplicate route names must be rejected at registration time
 
 #[test]
@@ -1675,6 +1727,187 @@ fn test_route_constraint_validation_error_code_is_validation_error() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+// ── Issue #1731: nested route-group prefixes must concatenate ────────────────
+
+#[test]
+fn test_join_route_prefix_concatenates_nested_prefixes() {
+    use crate::join_route_prefix;
+
+    assert_eq!(
+        join_route_prefix(&join_route_prefix("/api", "/v1"), "/users"),
+        "/api/v1/users"
+    );
+    // Missing, trailing and doubled slashes do not change the result.
+    assert_eq!(join_route_prefix("api/", "v1/"), "/api/v1");
+    assert_eq!(join_route_prefix("/api//", "//users"), "/api/users");
+    assert_eq!(join_route_prefix("", ""), "/");
+    assert_eq!(join_route_prefix("/", "/users"), "/users");
+}
+
+#[tokio::test]
+async fn test_nested_route_groups_register_route_at_combined_prefix() {
+    use crate::nest_route_group;
+
+    let v1: Router = Router::new().route("/users", get(|| async { "users" }));
+    let api = nest_route_group(Router::new(), "/v1/", v1);
+    let app = nest_route_group(Router::new(), "/api", api);
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/users")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(&bytes[..], b"users");
+
+    // The route is not reachable under only one of the prefixes.
+    for wrong in ["/users", "/v1/users", "/api/users"] {
+        let resp = app
+            .clone()
+            .oneshot(Request::builder().uri(wrong).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{wrong} must not match");
+    }
+}
+
+#[tokio::test]
+async fn test_route_group_with_root_prefix_is_merged() {
+    use crate::nest_route_group;
+
+    let group: Router = Router::new().route("/users", get(|| async { "users" }));
+    let app = nest_route_group(Router::new(), "/", group);
+
+    let resp = app
+        .oneshot(Request::builder().uri("/users").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+}
+
+// ── Issue #1734: the custom 404 handler must answer unmatched routes ─────────
+
+#[tokio::test]
+async fn test_custom_not_found_handler_answers_unmatched_route() {
+    let app = Router::new()
+        .route("/health", get(|| async { "ok" }))
+        .nest(
+            "/api",
+            Router::new().route("/users", get(|| async { "users" })),
+        )
+        .fallback(crate::handlers::not_found);
+
+    // A top-level miss and a miss under a nested prefix both reach it.
+    for path in ["/does-not-exist", "/api/does-not-exist"] {
+        let resp = app
+            .clone()
+            .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{path}");
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"]["code"], json!("NOT_FOUND"), "{path}");
+    }
+}
+
+#[tokio::test]
+async fn test_production_router_uses_custom_not_found_handler() {
+    let resp = test_app()
+        .oneshot(
+            Request::builder()
+                .uri("/no-such-endpoint")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["error"]["code"], json!("NOT_FOUND"));
+}
+
+// ── Issue #1726: catch-all routes must not loop on trailing-slash redirects ──
+
+#[test]
+fn test_trailing_slash_redirect_target_never_ends_with_slash() {
+    use crate::trailing_slash_redirect_target;
+
+    assert_eq!(trailing_slash_redirect_target("/a/"), Some("/a".to_string()));
+    assert_eq!(trailing_slash_redirect_target("/a/b///"), Some("/a/b".to_string()));
+    assert_eq!(trailing_slash_redirect_target("//"), Some("/".to_string()));
+    // Already-canonical paths are left alone, so a redirect target is never
+    // redirected again.
+    assert_eq!(trailing_slash_redirect_target("/a"), None);
+    assert_eq!(trailing_slash_redirect_target("/"), None);
+}
+
+fn catch_all_with_trailing_slash_redirect() -> Router {
+    Router::new()
+        .route("/{*rest}", get(|| async { "catch-all" }))
+        .layer(axum::middleware::from_fn(
+            crate::trailing_slash_redirect_middleware,
+        ))
+}
+
+#[tokio::test]
+async fn test_catch_all_with_trailing_slash_redirect_terminates() {
+    let app = catch_all_with_trailing_slash_redirect();
+
+    // Follow redirects the way a client would; the chain must end quickly.
+    let mut path = "/docs/page/".to_string();
+    let mut hops = 0;
+    let final_status = loop {
+        let resp = app
+            .clone()
+            .oneshot(Request::builder().uri(&path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        if resp.status() != StatusCode::PERMANENT_REDIRECT {
+            break resp.status();
+        }
+        hops += 1;
+        assert!(hops <= 1, "redirect loop detected at {path}");
+        path = resp
+            .headers()
+            .get("location")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+    };
+
+    assert_eq!(hops, 1);
+    assert_eq!(path, "/docs/page");
+    assert_eq!(final_status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn test_trailing_slash_redirect_keeps_query_string() {
+    let resp = catch_all_with_trailing_slash_redirect()
+        .oneshot(
+            Request::builder()
+                .uri("/docs/page/?lang=en")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::PERMANENT_REDIRECT);
+    assert_eq!(resp.headers().get("location").unwrap(), "/docs/page?lang=en");
 // ── Issue #1733: hyphenated route parameter names ─────────────────────────────
 
 /// GET `uri` against `app` and return the status and the body as text.
