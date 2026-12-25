@@ -782,6 +782,24 @@ mod tests {
     }
 
     #[test]
+    fn test_max_batch_size_not_initialized_fails() {
+        let env = Env::default();
+        let contract_id = env.register_contract(None, RouterMulticall);
+        let client = RouterMulticallClient::new(&env, &contract_id);
+
+        assert_eq!(client.try_max_batch_size(), Err(Ok(MulticallError::NotInitialized)));
+    }
+
+    #[test]
+    fn test_admin_not_initialized_fails() {
+        let env = Env::default();
+        let contract_id = env.register_contract(None, RouterMulticall);
+        let client = RouterMulticallClient::new(&env, &contract_id);
+
+        assert_eq!(client.try_admin(), Err(Ok(MulticallError::NotInitialized)));
+    }
+
+    #[test]
     fn test_double_initialize_fails() {
         let (_env, admin, client) = setup();
         let result = client.try_initialize(&admin, &10);
@@ -1204,6 +1222,33 @@ mod tests {
 
         assert!(client.get_batch_result(&0u64, &0u32).is_none());
         assert_eq!(client.get_batch_results(&0u64).len(), 0);
+    }
+
+    /// Issue #1033: stored batch results stay bounded while the newest results remain available.
+    #[test]
+    fn test_pruning_removes_oldest_batch_results() {
+        let (env, admin, client) = setup();
+        client.set_max_batch_size(&admin, &1);
+        let mock_id = env.register_contract(None, MockContract);
+        let caller = Address::generate(&env);
+
+        let mut calls = Vec::new(&env);
+        calls.push_back(CallDescriptor {
+            target: mock_id,
+            function: Symbol::new(&env, "success"),
+            required: false,
+            instruction_budget: None,
+            args: Vec::new(&env),
+        });
+
+        for _ in 0..=MAX_STORED_BATCHES {
+            client.execute_batch(&caller, &calls, &false, &true, &false, &None);
+        }
+
+        assert!(client.get_batch_result(&0u64, &0u32).is_none());
+        assert!(client
+            .get_batch_result(&MAX_STORED_BATCHES, &0u32)
+            .is_some());
     }
 
     #[test]
