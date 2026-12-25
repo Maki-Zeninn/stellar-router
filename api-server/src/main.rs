@@ -1,5 +1,6 @@
 mod handlers;
 mod rate_limit;
+mod route_metrics;
 mod rpc;
 mod state;
 mod types;
@@ -231,6 +232,9 @@ pub(crate) fn build_app(state: AppState, cors_origins: &[String]) -> Router {
 
     let docs = SwaggerUi::new("/docs/{tail:.*}").url("/openapi.json", ApiDoc::openapi());
 
+    // Issue #1728: per-route request counts and durations, served at /metrics.
+    let metrics = Arc::new(route_metrics::RouteMetrics::default());
+
     let mut app = Router::new()
         .route("/health", get(handlers::health))
         .route("/ready", get(handlers::ready))
@@ -239,6 +243,10 @@ pub(crate) fn build_app(state: AppState, cors_origins: &[String]) -> Router {
         .route("/routes/:name", get(get_route_decoded))
         .route("/ws", get(websocket::ws_handler))
         .route("/openapi.json", get(openapi_json))
+        .route(
+            "/metrics",
+            get(route_metrics::metrics_handler).with_state(metrics.clone()),
+        )
         .merge(docs);
 
     // When case-insensitive route matching is enabled, normalize the request
@@ -257,11 +265,17 @@ pub(crate) fn build_app(state: AppState, cors_origins: &[String]) -> Router {
     // never gets an `x-request-id`. `request_id_middleware` is applied
     // outermost so that it observes and tags every request, including
     // OPTIONS/CORS preflight requests, before `cors` can short-circuit them.
+    // `route_metrics_middleware` wraps the rate limiter so 429s are counted
+    // too.
     // `handler_timeout_middleware` is outermost so it bounds total handler
     // time (Issue #1768); per-route overrides are also enforced in handlers.
     app.layer(middleware::from_fn_with_state(
         state.clone(),
         rate_limit::rate_limit_middleware,
+    ))
+    .layer(middleware::from_fn_with_state(
+        metrics,
+        route_metrics::route_metrics_middleware,
     ))
     .layer(DefaultBodyLimit::max(1024 * 1024))
     .layer(cors)
@@ -653,6 +667,35 @@ mod router_tests {
         assert_eq!(normalize_path("///a///b//c"), "/a/b/c");
         assert_eq!(normalize_path("/users"), "/users");
         assert_eq!(normalize_path(""), "/");
+    }
+
+    #[tokio::test]
+    async fn metrics_endpoint_reports_route_requests() {
+        let app = build_app(test_state(), &["*".to_string()]);
+        let health = Request::builder()
+            .method(Method::GET)
+            .uri("/health")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(app.clone().oneshot(health).await.unwrap().status(), StatusCode::OK);
+
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/metrics")
+            .body(Body::empty())
+            .unwrap();
+        let response = app.oneshot(req).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        assert!(text.contains(
+            "http_requests_total{method=\"GET\",route=\"/health\",status=\"200\"} 1"
+        ));
+        assert!(text.contains(
+            "http_request_duration_seconds_count{method=\"GET\",route=\"/health\"} 1"
+        ));
     }
 
     #[tokio::test]
