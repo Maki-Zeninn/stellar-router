@@ -1835,12 +1835,12 @@ impl RouterCore {
     /// # Errors
     /// * [`RouterError::Unauthorized`] — if `caller` is not the admin.
     /// * [`RouterError::NotInitialized`] — if the contract has not been initialized.
-    /// * [`RouterError::InvalidRouteName`] — if `max_routes` is 0.
+    /// * [`RouterError::InvalidMaxRoutes`] — if `max_routes` is 0.
     pub fn set_max_routes(env: Env, caller: Address, max_routes: u32) -> Result<(), RouterError> {
         caller.require_auth();
         router_common::require_admin_simple!(&env, &caller, &DataKey::Admin, RouterError)?;
         if max_routes == 0 {
-            return Err(RouterError::InvalidRouteName);
+            return Err(RouterError::InvalidMaxRoutes);
         }
         let old_max: u32 = env
             .storage()

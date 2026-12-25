@@ -761,6 +761,7 @@ mod router_tests {
             .get(header::ACCESS_CONTROL_ALLOW_HEADERS)
             .is_some());
     }
+}
 
     /// Issue #1742: `request_id_middleware` is the outermost layer, so every
     /// response — including middleware-generated ones — carries an

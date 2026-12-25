@@ -947,7 +947,7 @@ impl RouterRegistry {
     fn registry_error_to_batch(env: &Env, err: RegistryError) -> router_common::BatchItemError {
         match err {
             RegistryError::AlreadyRegistered => router_common::BatchItemError::AlreadyExists,
-            RegistryError::InvalidVersion => router_common::BatchItemError::InvalidName,
+            RegistryError::InvalidVersion => router_common::BatchItemError::InvalidMetadata,
             RegistryError::Unauthorized => router_common::BatchItemError::Unauthorized,
             RegistryError::InvalidConstraint => router_common::BatchItemError::InvalidMetadata,
             RegistryError::NotInitialized => router_common::BatchItemError::Custom(
@@ -1443,6 +1443,17 @@ mod tests {
     }
 
     #[test]
+    fn test_unauthorized_deprecate_fails() {
+        let (env, admin, client) = setup();
+        let name = String::from_str(&env, "oracle");
+        let addr = Address::generate(&env);
+        client.register(&admin, &name, &addr, &1);
+        let attacker = Address::generate(&env);
+        let result = client.try_deprecate(&attacker, &name, &1, &None::<String>);
+        assert_eq!(result, Err(Ok(RegistryError::Unauthorized)));
+    }
+
+    #[test]
     fn test_transfer_admin() {
         let (env, admin, client) = setup();
         let new_admin = Address::generate(&env);
@@ -1707,7 +1718,7 @@ mod tests {
         assert_eq!(result.failures.len(), 2);
         assert_eq!(
             result.failures.get(0).unwrap().error,
-            router_common::BatchItemError::InvalidName
+            router_common::BatchItemError::InvalidMetadata
         );
         assert_eq!(
             result.failures.get(1).unwrap().error,
@@ -2640,7 +2651,7 @@ mod tests {
         assert_eq!(result.failures.get(0).unwrap().index, 1);
         assert_eq!(
             result.failures.get(0).unwrap().error,
-            router_common::BatchItemError::InvalidName
+            router_common::BatchItemError::InvalidMetadata
         );
         // Nothing should have been written: fail_fast only writes in the
         // second loop, which never runs once pre-validation fails.
