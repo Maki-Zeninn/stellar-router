@@ -5,10 +5,15 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,
 };
+use tokio::sync::{broadcast, Notify};
 use std::time::Duration;
 use tokio::sync::broadcast;
 
-use crate::{rpc::SorobanRpcClient, types::TransactionStatusEvent};
+use crate::{
+    rpc::SorobanRpcClient,
+    transform::TransformRegistry,
+    types::TransactionStatusEvent,
+};
 
 pub const MAX_WS_CONNECTIONS: usize = 100;
 pub const MAX_SUBSCRIPTIONS_PER_CONNECTION: usize = 100;
@@ -21,6 +26,12 @@ pub struct AppState {
     pub tx_status_tx: broadcast::Sender<TransactionStatusEvent>,
     pub tx_subscribers: Arc<DashMap<String, usize>>,
     pub ws_connection_count: Arc<AtomicUsize>,
+    /// Tracks in-flight HTTP requests so graceful shutdown can wait for them.
+    pub in_flight_requests: Arc<AtomicUsize>,
+    /// Notified when the last in-flight request completes.
+    pub in_flight_zero: Arc<Notify>,
+    /// Route-level before/after transformation hooks.
+    pub transforms: TransformRegistry,
     /// When true, route matching ignores case (e.g. `/Users` matches `/users`).
     /// Defaults to false to preserve case-sensitive matching.
     pub case_insensitive_routes: bool,
@@ -90,6 +101,9 @@ impl AppState {
             tx_status_tx,
             tx_subscribers: Arc::new(DashMap::new()),
             ws_connection_count: Arc::new(AtomicUsize::new(0)),
+            in_flight_requests: Arc::new(AtomicUsize::new(0)),
+            in_flight_zero: Arc::new(Notify::new()),
+            transforms: TransformRegistry::new(),
             case_insensitive_routes,
             registered_route_names: Arc::new(DashMap::new()),
             handler_timeout,

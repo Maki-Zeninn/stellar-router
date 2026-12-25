@@ -1,8 +1,10 @@
+mod constraints;
 mod handlers;
 mod rate_limit;
 mod route_metrics;
 mod rpc;
 mod state;
+mod transform;
 mod types;
 mod websocket;
 
@@ -11,6 +13,7 @@ mod tests;
 
 use anyhow::{Context, Result};
 use axum::{
+    extract::{DefaultBodyLimit, Path, State},
     extract::{DefaultBodyLimit, Path},
     extract::DefaultBodyLimit,
     extract::Path,
@@ -191,6 +194,7 @@ async fn main() -> Result<()> {
         route_timeouts,
     );
 
+    let app = build_app(state.clone(), &args.cors_origins);
     let app = with_trailing_slash_normalization(build_app(state, &args.cors_origins));
 
     let addr: SocketAddr = args
@@ -210,9 +214,31 @@ async fn main() -> Result<()> {
     // reaching its `sleep`) until a signal actually arrives.
     let shutdown_started = Arc::new(tokio::sync::Notify::new());
     let shutdown_started_tx = shutdown_started.clone();
+    let shutdown_state = state.clone();
     let shutdown = async move {
         shutdown_signal().await;
         shutdown_started_tx.notify_one();
+        // After signal, wait for in-flight requests to drain (or timeout handled by select).
+        let inflight = shutdown_state
+            .in_flight_requests
+            .load(std::sync::atomic::Ordering::SeqCst);
+        if inflight > 0 {
+            info!(in_flight = inflight, "Waiting for in-flight requests to complete");
+            loop {
+                // Register the waiter before re-reading the counter so a
+                // completion between the read and `await` cannot be missed.
+                let notified = shutdown_state.in_flight_zero.notified();
+                if shutdown_state
+                    .in_flight_requests
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    == 0
+                {
+                    break;
+                }
+                notified.await;
+            }
+        }
+        info!("All in-flight requests completed");
     };
 
     let serve = axum::serve(
@@ -226,7 +252,9 @@ async fn main() -> Result<()> {
     tokio::select! {
         result = serve => result?,
         _ = drain_deadline(shutdown_started, drain_timeout) => {
+            let inflight = state.in_flight_requests.load(std::sync::atomic::Ordering::SeqCst);
             warn!(
+                in_flight = inflight,
                 "Graceful shutdown drain timed out after {}s, forcing exit",
                 args.shutdown_timeout_secs
             );
@@ -303,6 +331,12 @@ pub(crate) fn build_app(state: AppState, cors_origins: &[String]) -> Router {
     app.layer(middleware::from_fn(request_id_middleware))
         .with_state(state)
     // Layers are applied outermost-last: the last `.layer()` call wraps
+    // everything added before it, so it sees every request first and every
+    // response last. `rate_limit_middleware` stays innermost so a 429 is
+    // still tagged with an `x-request-id` and CORS headers. `in_flight`
+    // and `request_id` are outermost so every request (including CORS
+    // preflights) is counted and tagged. Transform hooks sit inside CORS so
+    // they only run for requests that actually reach a handler.
     // everything added before it, so it sees every request first and
     // every response last. `rate_limit_middleware` must be innermost
     // (added first here) so that `request_id_middleware` and `cors`
@@ -324,10 +358,18 @@ pub(crate) fn build_app(state: AppState, cors_origins: &[String]) -> Router {
         route_metrics::route_metrics_middleware,
     ))
     .layer(DefaultBodyLimit::max(1024 * 1024))
+    .layer(middleware::from_fn_with_state(
+        state.clone(),
+        crate::transform::transform_middleware,
+    ))
     .layer(cors)
+    .layer(middleware::from_fn(cors_preflight_middleware))
+    .layer(middleware::from_fn(panic_recovery_middleware))
+    .layer(middleware::from_fn(normalize_path_middleware))
     .layer(middleware::from_fn(request_id_middleware))
     .layer(middleware::from_fn_with_state(
         state.clone(),
+        in_flight_middleware,
         handler_timeout_middleware,
     ))
     .with_state(state)
@@ -510,7 +552,7 @@ async fn panic_recovery_middleware(req: Request<axum::body::Body>, next: Next) -
     let uri = req.uri().clone();
     match std::panic::catch_unwind(AssertUnwindSafe(|| next.run(req))) {
         Ok(fut) => match std::panic::catch_unwind(AssertUnwindSafe(|| {
-            futures::executor::block_on(fut)
+            futures_util::executor::block_on(fut)
         })) {
             Ok(response) => response,
             Err(_) => {
@@ -620,13 +662,25 @@ async fn openapi_json() -> Json<utoipa::openapi::OpenApi> {
     Json(ApiDoc::openapi())
 }
 
-/// Attach a unique `request_id` (UUID v4) to every request span and response header.
+/// Attach a unique `request_id` to every request span and response header.
 ///
-/// All logs emitted while handling the request inherit the `request_id` field
-/// from the enclosing span, enabling correlation across log lines for a single
-/// request. The ID is also returned to the client in the `X-Request-Id` header.
-async fn request_id_middleware(req: Request<axum::body::Body>, next: Next) -> Response {
-    let request_id = uuid::Uuid::new_v4().to_string();
+/// If the client supplies a valid `X-Request-Id` header it is reused (after
+/// basic sanitization) so upstream services can correlate logs. Otherwise a
+/// UUID v4 is generated. The ID is always returned to the client in the
+/// `X-Request-Id` response header.
+async fn request_id_middleware(mut req: Request<axum::body::Body>, next: Next) -> Response {
+    let request_id = req
+        .headers()
+        .get("x-request-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|v| !v.is_empty() && v.len() <= 128 && v.chars().all(|c| c.is_ascii_graphic()))
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    // Ensure downstream handlers/middleware see the resolved request ID.
+    if let Ok(val) = HeaderValue::from_str(&request_id) {
+        req.headers_mut().insert("x-request-id", val);
+    }
     let method = req.method().clone();
     let uri = req.uri().clone();
 
@@ -639,6 +693,21 @@ async fn request_id_middleware(req: Request<axum::body::Body>, next: Next) -> Re
 
     async move {
         info!(request_id = %request_id, %method, %uri, "incoming request");
+        let mut response = match std::panic::catch_unwind(AssertUnwindSafe(|| next.run(req))) {
+            Ok(fut) => match std::panic::catch_unwind(AssertUnwindSafe(|| {
+                futures_util::executor::block_on(fut)
+            })) {
+                Ok(response) => response,
+                Err(_) => {
+                    warn!(request_id = %request_id, "panic recovered while handling request");
+                    panic_response()
+                }
+            },
+            Err(_) => {
+                warn!(request_id = %request_id, "panic recovered before handling request");
+                panic_response()
+            }
+        };
         // Panic recovery is handled once, by `panic_recovery_middleware`,
         // which wraps this middleware — so a panic never escapes the layer
         // stack without a 500 ErrorResponse. This middleware stays
@@ -656,6 +725,23 @@ async fn request_id_middleware(req: Request<axum::body::Body>, next: Next) -> Re
     .await
 }
 
+
+/// Tracks in-flight HTTP requests so the server can drain them during
+/// graceful shutdown (Issue #1750). WebSocket upgrades are counted for the
+/// lifetime of the upgraded connection.
+async fn in_flight_middleware(
+    State(state): State<AppState>,
+    req: Request<axum::body::Body>,
+    next: Next,
+) -> Response {
+    state.in_flight_requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let response = next.run(req).await;
+    let prev = state.in_flight_requests.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    if prev == 1 {
+        state.in_flight_zero.notify_waiters();
+    }
+    response
+}
 pub(crate) fn build_cors_layer(origins: &[String]) -> CorsLayer {
     let allow_methods = [Method::GET, Method::POST, Method::OPTIONS];
     let allow_headers = [header::CONTENT_TYPE, header::AUTHORIZATION];
@@ -862,6 +948,78 @@ mod router_tests {
             .unwrap();
         let response = app.oneshot(req).await.unwrap();
         assert_ne!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[tokio::test]
+    async fn test_in_flight_counter_tracks_requests() {
+        let state = test_state();
+        assert_eq!(
+            state
+                .in_flight_requests
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        let app = Router::new()
+            .route("/slow", get(|| async { "ok" }))
+            .layer(middleware::from_fn_with_state(
+                state.clone(),
+                in_flight_middleware,
+            ))
+            .with_state(());
+        let _ = app
+            .oneshot(
+                Request::builder()
+                    .uri("/slow")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            state
+                .in_flight_requests
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "in-flight count must return to zero after the response completes"
+        );
+    }
+
+    #[tokio::test]
+    async fn request_id_is_generated_and_echoed() {
+        let app = Router::new()
+            .route("/ping", get(|| async { "pong" }))
+            .layer(middleware::from_fn(request_id_middleware));
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/ping")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let id = response
+            .headers()
+            .get("x-request-id")
+            .expect("response must carry x-request-id")
+            .to_str()
+            .unwrap();
+        assert!(uuid::Uuid::parse_str(id).is_ok(), "id must be a UUID");
+
+        // A valid upstream request id is propagated for cross-service tracing.
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/ping")
+                    .header("x-request-id", "upstream-trace-42")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.headers()["x-request-id"], "upstream-trace-42");
     }
 
     #[tokio::test]
