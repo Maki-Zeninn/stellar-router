@@ -12,8 +12,8 @@ services:
   # ── API server ───────────────────────────────────────────────────────────────
   api-server:
     build:
-      context: ./api-server
-      dockerfile: Dockerfile
+      context: .
+      dockerfile: api-server/Dockerfile
     environment:
       LISTEN_ADDR: 0.0.0.0:8080
       SOROBAN_RPC_URL: ${SOROBAN_RPC_URL:-https://soroban-testnet.stellar.org}

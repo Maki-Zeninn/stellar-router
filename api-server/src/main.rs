@@ -1,5 +1,6 @@
 mod handlers;
 mod rate_limit;
+mod route_metrics;
 mod rpc;
 mod state;
 mod types;
@@ -11,6 +12,8 @@ mod tests;
 use anyhow::{Context, Result};
 use axum::{
     extract::{DefaultBodyLimit, Path},
+    extract::DefaultBodyLimit,
+    extract::Path,
     http::{header, HeaderValue, Method, Request, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -116,6 +119,15 @@ struct Args {
     /// Enable case-insensitive route matching (e.g. `/Users` matches `/users`).
     #[arg(long, env = "CASE_INSENSITIVE_ROUTES", default_value_t = false)]
     case_insensitive_routes: bool,
+
+    /// Default handler timeout in seconds. Requests exceeding this return 504.
+    #[arg(long, env = "HANDLER_TIMEOUT_SECS", default_value = "30")]
+    handler_timeout_secs: u64,
+
+    /// Per-route timeout overrides as comma-separated `name=seconds` pairs.
+    /// Example: `users=5,health=1`. Applies to `/routes/:name` requests.
+    #[arg(long, env = "ROUTE_TIMEOUTS", default_value = "")]
+    route_timeouts: String,
 }
 
 #[tokio::main]
@@ -145,13 +157,26 @@ async fn main() -> Result<()> {
     });
     rate_limiter.spawn_sweeper();
 
-    let state = AppState::new(
+    let mut route_timeouts = std::collections::HashMap::new();
+    for item in args.route_timeouts.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let (name, secs) = item
+            .split_once('=')
+            .with_context(|| format!("invalid ROUTE_TIMEOUTS entry '{item}', expected name=seconds"))?;
+        let secs: u64 = secs
+            .parse()
+            .with_context(|| format!("invalid timeout seconds in ROUTE_TIMEOUTS entry '{item}'"))?;
+        route_timeouts.insert(name.to_string(), std::time::Duration::from_secs(secs));
+    }
+
+    let state = AppState::new_with_timeouts(
         args.rpc_url,
         args.execution_contract_id,
         args.router_core_contract_id,
         rate_limiter,
         args.rpc_timeout_secs,
         args.case_insensitive_routes,
+        std::time::Duration::from_secs(args.handler_timeout_secs),
+        route_timeouts,
     );
 
     let app = build_app(state, &args.cors_origins);
@@ -209,6 +234,10 @@ pub(crate) fn build_app(state: AppState, cors_origins: &[String]) -> Router {
     let docs = SwaggerUi::new("/docs/{tail:.*}").url("/openapi.json", ApiDoc::openapi());
 
     let app = Router::new()
+    // Issue #1728: per-route request counts and durations, served at /metrics.
+    let metrics = Arc::new(route_metrics::RouteMetrics::default());
+
+    let mut app = Router::new()
         .route("/health", get(handlers::health))
         .route("/ready", get(handlers::ready))
         .route("/simulate", post(handlers::simulate))
@@ -216,6 +245,10 @@ pub(crate) fn build_app(state: AppState, cors_origins: &[String]) -> Router {
         .route("/routes/:name", get(get_route_decoded))
         .route("/ws", get(websocket::ws_handler))
         .route("/openapi.json", get(openapi_json))
+        .route(
+            "/metrics",
+            get(route_metrics::metrics_handler).with_state(metrics.clone()),
+        )
         .merge(docs);
 
     // Issue #1742: there must be exactly one middleware stack, built here,
@@ -251,6 +284,35 @@ pub(crate) fn build_app(state: AppState, cors_origins: &[String]) -> Router {
 
     app.layer(middleware::from_fn(request_id_middleware))
         .with_state(state)
+    // Layers are applied outermost-last: the last `.layer()` call wraps
+    // everything added before it, so it sees every request first and
+    // every response last. `rate_limit_middleware` must be innermost
+    // (added first here) so that `request_id_middleware` and `cors`
+    // wrap it — otherwise a 429 it returns bypasses CORS entirely
+    // (browsers see an opaque CORS failure instead of the 429 body) and
+    // never gets an `x-request-id`. `request_id_middleware` is applied
+    // outermost so that it observes and tags every request, including
+    // OPTIONS/CORS preflight requests, before `cors` can short-circuit them.
+    // `route_metrics_middleware` wraps the rate limiter so 429s are counted
+    // too.
+    // `handler_timeout_middleware` is outermost so it bounds total handler
+    // time (Issue #1768); per-route overrides are also enforced in handlers.
+    app.layer(middleware::from_fn_with_state(
+        state.clone(),
+        rate_limit::rate_limit_middleware,
+    ))
+    .layer(middleware::from_fn_with_state(
+        metrics,
+        route_metrics::route_metrics_middleware,
+    ))
+    .layer(DefaultBodyLimit::max(1024 * 1024))
+    .layer(cors)
+    .layer(middleware::from_fn(request_id_middleware))
+    .layer(middleware::from_fn_with_state(
+        state.clone(),
+        handler_timeout_middleware,
+    ))
+    .with_state(state)
 }
 
 /// Rewrites the request URI path to lowercase so route matching is
@@ -307,12 +369,29 @@ pub(crate) fn percent_decode_param(raw: &str) -> String {
 
 /// Handler for `/routes/:name` that percent-decodes the `name` parameter
 /// before delegating to `handlers::get_route` (Issue #1784).
+/// Applies a per-route timeout when configured (Issue #1768).
 async fn get_route_decoded(
     axum::extract::State(state): axum::extract::State<AppState>,
     Path(name): Path<String>,
 ) -> Response {
     let decoded = percent_decode_param(&name);
-    handlers::get_route(axum::extract::State(state), Path(decoded)).await
+    let key = if state.case_insensitive_routes { decoded.to_ascii_lowercase() } else { decoded.clone() };
+    let timeout = state
+        .route_timeouts
+        .get(&key)
+        .copied()
+        .unwrap_or(state.handler_timeout);
+    match tokio::time::timeout(timeout, handlers::get_route(axum::extract::State(state), Path(decoded))).await {
+        Ok(resp) => resp.into_response(),
+        Err(_) => (
+            StatusCode::GATEWAY_TIMEOUT,
+            Json(crate::types::ErrorResponse::new(
+                crate::types::ErrorCode::InternalError,
+                "route handler timed out",
+            )),
+        )
+            .into_response(),
+    }
 }
 
 /// Catches panics raised while handling a request (including inside
@@ -339,14 +418,35 @@ async fn panic_recovery_middleware(req: Request<axum::body::Body>, next: Next) -
 }
 
 fn panic_response() -> Response {
-    let body = Json(crate::types::ErrorResponse {
-        error: crate::types::ErrorDetail {
-            code: crate::types::ErrorCode::InternalError,
-            message: "internal server error".to_string(),
-            details: None,
-        },
-    });
+    let body = Json(crate::types::ErrorResponse::new(
+        crate::types::ErrorCode::InternalError,
+        "internal server error",
+    ));
     (StatusCode::INTERNAL_SERVER_ERROR, body).into_response()
+}
+
+/// Enforces a global handler timeout (Issue #1768). This protects handlers
+/// that do not have a per-route timeout configured (e.g. `/simulate`).
+/// WebSocket upgrades are exempt because they are long-lived by design.
+async fn handler_timeout_middleware(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    req: Request<axum::body::Body>,
+    next: Next,
+) -> Response {
+    if req.uri().path() == "/ws" {
+        return next.run(req).await;
+    }
+    match tokio::time::timeout(state.handler_timeout, next.run(req)).await {
+        Ok(resp) => resp,
+        Err(_) => (
+            StatusCode::GATEWAY_TIMEOUT,
+            Json(crate::types::ErrorResponse::new(
+                crate::types::ErrorCode::InternalError,
+                "handler timed out",
+            )),
+        )
+            .into_response(),
+    }
 }
 
 /// Maps a file extension to a MIME content type (Issue #1785).
@@ -590,6 +690,35 @@ mod router_tests {
         assert_eq!(normalize_path("///a///b//c"), "/a/b/c");
         assert_eq!(normalize_path("/users"), "/users");
         assert_eq!(normalize_path(""), "/");
+    }
+
+    #[tokio::test]
+    async fn metrics_endpoint_reports_route_requests() {
+        let app = build_app(test_state(), &["*".to_string()]);
+        let health = Request::builder()
+            .method(Method::GET)
+            .uri("/health")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(app.clone().oneshot(health).await.unwrap().status(), StatusCode::OK);
+
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/metrics")
+            .body(Body::empty())
+            .unwrap();
+        let response = app.oneshot(req).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        assert!(text.contains(
+            "http_requests_total{method=\"GET\",route=\"/health\",status=\"200\"} 1"
+        ));
+        assert!(text.contains(
+            "http_request_duration_seconds_count{method=\"GET\",route=\"/health\"} 1"
+        ));
     }
 
     #[tokio::test]
