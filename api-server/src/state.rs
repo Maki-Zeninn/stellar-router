@@ -1,3 +1,5 @@
+use crate::error_pages::CustomErrorPages;
+use crate::ip_filter::IpFilter;
 use crate::rate_limit::RateLimiter;
 use dashmap::DashMap;
 use std::collections::HashMap;
@@ -127,6 +129,18 @@ impl AppState {
     /// Builder-style setter for enabling case-insensitive route matching.
     pub fn with_case_insensitive_routes(mut self, enabled: bool) -> Self {
         self.case_insensitive_routes = enabled;
+        self
+    }
+
+    /// Builder-style setter for the IP filter configuration.
+    pub fn with_ip_filter(mut self, ip_filter: IpFilter) -> Self {
+        self.ip_filter = ip_filter;
+        self
+    }
+
+    /// Builder-style setter for the custom error pages registry.
+    pub fn with_custom_error_pages(mut self, custom_error_pages: Arc<CustomErrorPages>) -> Self {
+        self.custom_error_pages = custom_error_pages;
         self
     }
 

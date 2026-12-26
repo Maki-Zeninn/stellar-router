@@ -106,7 +106,23 @@ Real-time transaction status updates via WebSocket.
 export LISTEN_ADDR="127.0.0.1:8080"
 export SOROBAN_RPC_URL="https://soroban-testnet.stellar.org"
 export ROUTER_EXECUTION_CONTRACT_ID="CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
+export IP_ALLOWED_IPS="127.0.0.1,10.0.0.1"   # optional allow list (empty = allow all)
+export IP_DENIED_IPS="192.168.0.1"          # optional deny list (empty = none)
 ```
+
+### IP Access Control
+
+Set `IP_ALLOWED_IPS` / `--ip-allowed` to restrict access to specific client
+IPs. Set `IP_DENIED_IPS` / `--ip-denied` to always deny specific IPs (the
+deny list wins). Requests from non-allowed IPs are rejected with `403
+Forbidden`. With neither list configured, every client is allowed.
+
+### Custom Error Pages
+
+Custom error pages can be registered for any HTTP status code (for
+example 404 or 500) via `CustomErrorPages::set`. A middleware then serves
+the registered page for every response with that status. The standard
+JSON `ErrorResponse` pages for 404 and 500 are installed by default.
 
 ### Start Server
 

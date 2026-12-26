@@ -1,5 +1,6 @@
 mod constraints;
 mod handlers;
+mod ip_filter;
 mod rate_limit;
 mod route_metrics;
 mod rpc;
@@ -19,13 +20,12 @@ use axum::{
     extract::Path,
     http::{header, HeaderValue, Method, Request, StatusCode},
     middleware::{self, Next},
-    response::{IntoResponse, Response},
+    response::Response,
     routing::{get, post},
     Json, Router,
 };
 use clap::Parser;
 use std::net::SocketAddr;
-use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use tower_http::compression::CompressionLayer;
 use tower_http::cors::{AllowOrigin, CorsLayer};
@@ -36,8 +36,11 @@ use utoipa::OpenApi;
 use utoipa_swagger_ui::SwaggerUi;
 
 use crate::{
+    error_pages::{json_error_page, CustomErrorPages},
+    ip_filter::IpFilter,
     rate_limit::{RateLimitConfig, RateLimiter},
     state::AppState,
+    types::ErrorCode,
 };
 
 #[derive(OpenApi)]
@@ -108,9 +111,19 @@ struct Args {
     /// Omit to disable cross-origin requests (production default).
     #[arg(long, env = "CORS_ORIGINS", value_delimiter = ',')]
     cors_origins: Vec<String>,
+
+    /// Comma-separated client IPs allowed to access the API (empty = allow all).
+    #[arg(long, env = "IP_ALLOWED_IPS", value_delimiter = ',')]
+    ip_allowed: Vec<String>,
+
+    /// Comma-separated client IPs denied access to the API (empty = none).
+    #[arg(long, env = "IP_DENIED_IPS", value_delimiter = ',')]
+    ip_denied: Vec<String>,
+
     /// Maximum number of /simulate requests allowed per window.
     #[arg(long, env = "RATE_LIMIT_MAX_REQUESTS", default_value = "100")]
     rate_limit_max_requests: u32,
+
     /// Sliding window for rate limiting in seconds.
     #[arg(long, env = "RATE_LIMIT_WINDOW_SECS", default_value = "60")]
     rate_limit_window_secs: u64,
@@ -122,7 +135,7 @@ struct Args {
     #[arg(long, env = "SHUTDOWN_TIMEOUT_SECS", default_value = "30")]
     shutdown_timeout_secs: u64,
 
-    /// Soroban RPC request timeout in seconds. Wired through to SorobanRpcClient::with_timeout.
+    /// Soroban RPC request timeout in seconds.
     #[arg(long, env = "RPC_TIMEOUT_SECS", default_value = "10")]
     rpc_timeout_secs: u64,
 
@@ -248,7 +261,7 @@ async fn main() -> Result<()> {
             SocketAddr,
         >(app),
     )
-    .with_graceful_shutdown(shutdown);
+    .with_graceful_shutdown(shutdown_signal());
 
     tokio::select! {
         result = serve => result?,
@@ -265,15 +278,12 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-/// Builds the production router shared by `main()` and the tests (Issue
-/// #1608): every route, Swagger UI, rate limiting, the 1 MiB body limit,
-/// CORS and the request-id middleware, in the canonical layer order.
-/// Having tests call this means drift in route registration or layer order
-/// shows up as a test failure instead of a production bug.
+/// Builds the production router shared by `main()` and the tests: every
+/// route, Swagger UI, rate limiting, the 1 MiB body limit, CORS, request-id
+/// tagging, IP allow/deny filtering and custom error pages, in the
+/// canonical layer order.
 pub(crate) fn build_app(state: AppState, cors_origins: &[String]) -> Router {
     let cors = build_cors_layer(cors_origins);
-    let case_insensitive_routes = state.case_insensitive_routes;
-
     let docs = SwaggerUi::new("/docs/{tail:.*}").url("/openapi.json", ApiDoc::openapi());
 
     let app = Router::new()
@@ -285,7 +295,7 @@ pub(crate) fn build_app(state: AppState, cors_origins: &[String]) -> Router {
         .route("/ready", get(handlers::ready))
         .route("/simulate", post(handlers::simulate))
         .route("/routes", get(handlers::list_routes))
-        .route("/routes/:name", get(get_route_decoded))
+        .route("/routes/:name", get(handlers::get_route))
         .route("/ws", get(websocket::ws_handler))
         .route("/openapi.json", get(openapi_json))
         .merge(docs)
@@ -773,52 +783,6 @@ pub(crate) fn build_cors_layer(origins: &[String]) -> CorsLayer {
         .allow_origin(allow_origin)
         .allow_methods(allow_methods)
         .allow_headers(allow_headers)
-}
-
-/// Normalizes a request path by collapsing empty segments (e.g. `//users`
-/// becomes `/users`) so that route matching never sees empty segments and
-/// cannot panic (Issue #1780). Trailing slashes are preserved as a single
-/// trailing slash.
-pub(crate) fn normalize_path(path: &str) -> String {
-    let mut normalized = String::with_capacity(path.len());
-    let mut prev_was_slash = false;
-    for ch in path.chars() {
-        if ch == '/' {
-            if !prev_was_slash {
-                normalized.push(ch);
-            }
-            prev_was_slash = true;
-        } else {
-            normalized.push(ch);
-            prev_was_slash = false;
-        }
-    }
-    if normalized.is_empty() {
-        normalized.push('/');
-    }
-    normalized
-}
-
-/// Rewrites the request URI to a normalized path before route dispatch,
-/// preventing panics on empty path segments (Issue #1780).
-async fn normalize_path_middleware(mut req: Request<axum::body::Body>, next: Next) -> Response {
-    let original = req.uri().path().to_string();
-    let normalized = normalize_path(&original);
-    if normalized != original {
-        let mut parts = req.uri().clone().into_parts();
-        let query = parts.path_and_query.as_ref().and_then(|pq| pq.query());
-        let new_pq = match query {
-            Some(q) => format!("{}?{}", normalized, q),
-            None => normalized,
-        };
-        if let Ok(pq) = new_pq.parse() {
-            parts.path_and_query = Some(pq);
-            if let Ok(uri) = axum::http::Uri::from_parts(parts) {
-                *req.uri_mut() = uri;
-            }
-        }
-    }
-    next.run(req).await
 }
 
 async fn shutdown_signal() {
