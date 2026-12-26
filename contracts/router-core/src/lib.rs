@@ -258,25 +258,44 @@ pub struct RouterStats {
 
 // ΓöÇΓöÇ Errors ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
 
+/// Errors returned by the router-core contract. Each function's `# Errors`
+/// section lists the variants it can return and when.
 #[contracterror]
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub enum RouterError {
+    /// `initialize` was called but the contract already has an admin set.
     AlreadyInitialized = 1,
+    /// An entry point that needs the stored admin was called before `initialize`.
     NotInitialized = 2,
+    /// `caller` is not the stored admin.
     Unauthorized = 3,
+    /// No route (or alias) is registered under the requested name.
     RouteNotFound = 4,
+    /// The route, or a route it depends on, is paused.
     RoutePaused = 5,
+    /// The whole router is paused with `set_paused`.
     RouterPaused = 6,
+    /// A route or alias with this name is already registered.
     RouteAlreadyExists = 7,
+    /// The route name fails validation, or a route cap of zero was requested.
     InvalidRouteName = 8,
+    /// Route metadata exceeds its size limits or has an empty or blank tag.
     InvalidMetadata = 9,
+    /// The dependency would create a cycle in the route dependency graph.
     CircularDependency = 10,
+    /// The route cannot be removed because other routes depend on it.
     RouteInUse = 11,
+    /// The address is the zero address.
     InvalidAddress = 12,
+    /// The route's TTL has lapsed; extend it before it expires.
     RouteExpired = 13,
+    /// A route score field is above `MAX_SCORE_VALUE`.
     InvalidScore = 14,
+    /// A route TTL or TTL extension of zero ledgers was requested.
     InvalidTtlExtension = 15,
+    /// Dependency resolution went deeper than `MAX_RECURSION_DEPTH`.
     RecursionLimitExceeded = 16,
+    /// Registering the route would exceed the configured maximum number of routes.
     TooManyRoutes = 17,
     /// `fee_divisor` must be positive (> 0) when configuring scoring weights.
     InvalidScoringWeights = 18,
@@ -631,7 +650,7 @@ impl RouterCore {
         Self::remove_aliases_for_route(&env, &name);
 
         // Removing a route may invalidate the cached best route; refresh it.
-        Self::recompute_best_route(&env);
+        scoring::recompute_best_route(&env);
 
         env.events().publish(
             (Symbol::new(&env, router_common::EVENT_ROUTE_REMOVED),),
@@ -792,7 +811,7 @@ impl RouterCore {
         }
 
         // Removing routes may invalidate the cached best route; refresh it once.
-        Self::recompute_best_route(&env);
+        scoring::recompute_best_route(&env);
 
         Ok(result)
     }
@@ -965,7 +984,7 @@ impl RouterCore {
         );
 
         // Pause state affects best-route eligibility; refresh the cache.
-        Self::recompute_best_route(&env);
+        scoring::recompute_best_route(&env);
 
         Ok(())
     }
@@ -999,6 +1018,24 @@ impl RouterCore {
         );
 
         Ok(())
+    }
+
+    /// Get whether the router is globally paused.
+    ///
+    /// Read-only view of the flag set by [`Self::set_paused`]. An
+    /// uninitialized contract reads as not paused.
+    ///
+    /// # Arguments
+    /// * `env` - The Soroban environment.
+    ///
+    /// # Returns
+    /// `true` while the router is paused, `false` otherwise.
+    pub fn is_paused(env: Env) -> bool {
+        router_common::extend_instance_ttl(&env, INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
+        env.storage()
+            .instance()
+            .get(&DataKey::Paused)
+            .unwrap_or(false)
     }
 
 
@@ -1603,12 +1640,12 @@ impl RouterCore {
     /// # Errors
     /// * [`RouterError::Unauthorized`] — if `caller` is not the admin.
     /// * [`RouterError::NotInitialized`] — if the contract has not been initialized.
-    /// * [`RouterError::InvalidRouteName`] — if `max_routes` is 0.
+    /// * [`RouterError::InvalidMaxRoutes`] — if `max_routes` is 0.
     pub fn set_max_routes(env: Env, caller: Address, max_routes: u32) -> Result<(), RouterError> {
         caller.require_auth();
         router_common::require_admin_simple!(&env, &caller, &DataKey::Admin, RouterError)?;
         if max_routes == 0 {
-            return Err(RouterError::InvalidRouteName);
+            return Err(RouterError::InvalidMaxRoutes);
         }
         env.storage()
             .instance()
@@ -1950,7 +1987,7 @@ impl RouterCore {
             .set(&DataKey::ScoringWeights, &weights);
 
         // Re-rank routes using the new weights.
-        Self::recompute_best_route(&env);
+        scoring::recompute_best_route(&env);
 
         Ok(())
     }
@@ -2010,7 +2047,7 @@ impl RouterCore {
             ),
         );
 
-        Self::recompute_best_route(&env);
+        scoring::recompute_best_route(&env);
 
         Ok(())
     }
@@ -2060,7 +2097,7 @@ impl RouterCore {
             );
         }
 
-        Self::recompute_best_route(&env);
+        scoring::recompute_best_route(&env);
 
         Ok(())
     }
@@ -2075,8 +2112,9 @@ impl RouterCore {
 
     /// Select the best route from a list of candidates.
     ///
-    /// Evaluates each candidate route using a composite score:
-    /// `liquidity_score + reliability_score - fee_bps / 10`
+    /// Evaluates each candidate route using the configured composite score:
+    /// `liquidity_weight * liquidity_score + reliability_weight * reliability_score
+    /// - fee_bps / fee_divisor`. Defaults to `(1, 1, 10)` when no weights are set.
     ///
     /// Routes that are paused, expired, or have no score are skipped. Returns the name
     /// of the highest-scoring available route, or `fallback_name` if no
@@ -2112,6 +2150,7 @@ impl RouterCore {
 
         let mut best_name: Option<String> = None;
         let mut best_score: i64 = i64::MIN;
+        let weights = Self::scoring_weights_internal(&env);
 
         for name in candidates.iter() {
             // Skip paused or expired routes
@@ -2130,11 +2169,9 @@ impl RouterCore {
                     None => continue,
                 };
 
-            // Composite score: liquidity + reliability - fee_bps/10
-            let composite = (score.liquidity_score as i64)
-                .checked_add(score.reliability_score as i64)
-                .unwrap()
-                - (score.fee_bps as i64 / 10);
+            let composite = weights.liquidity_weight * (score.liquidity_score as i64)
+                + weights.reliability_weight * (score.reliability_score as i64)
+                - (score.fee_bps as i64 / weights.fee_divisor);
 
             if composite > best_score {
                 best_score = composite;
@@ -2352,65 +2389,6 @@ impl RouterCore {
         stack.pop_back();
 
         Ok(())
-    }
-
-    /// Recompute and cache the highest-scoring, non-paused route.
-    ///
-    /// Performs a single O(n) scan over all routes and stores the winner under
-    /// [`DataKey::BestRoute`] (or removes the key when no scored, non-paused
-    /// route exists). This is called only from write paths that can change the
-    /// outcome ΓÇö scoring, pausing, and route removal ΓÇö so that the hot
-    /// [`resolve`] path can read the result in O(1).
-    fn recompute_best_route(env: &Env) {
-        let names = Self::get_route_names(env);
-        let mut best_name: Option<String> = None;
-        let mut best_score: i64 = i64::MIN;
-
-        // Load configurable weights (falls back to defaults when not set).
-        let weights = Self::scoring_weights_internal(env);
-
-        for name in names.iter() {
-            // Skip missing or paused routes
-            match env
-                .storage()
-                .instance()
-                .get::<DataKey, RouteEntry>(&DataKey::Route(name.clone()))
-            {
-                Some(e) if !e.paused => {}
-                _ => continue,
-            }
-
-            // Skip routes without a score
-            let score: RouteScore =
-                match env.storage().instance().get(&DataKey::Score(name.clone())) {
-                    Some(s) => s,
-                    None => continue,
-                };
-
-            // Composite score using configurable weights:
-            //   liquidity_weight * liquidity_score
-            // + reliability_weight * reliability_score
-            // - fee_bps / fee_divisor
-            let composite = weights.liquidity_weight * (score.liquidity_score as i64)
-                + weights.reliability_weight * (score.reliability_score as i64)
-                - (score.fee_bps as i64 / weights.fee_divisor);
-
-            if composite > best_score {
-                best_score = composite;
-                best_name = Some(name.clone());
-            }
-        }
-
-        match best_name {
-            Some(name) => {
-                env.storage().instance().set(&DataKey::BestRoute, &name);
-                env.events().publish(
-                    (Symbol::new(env, router_common::EVENT_BEST_ROUTE_SELECTED),),
-                    (name, best_score),
-                );
-            }
-            None => env.storage().instance().remove(&DataKey::BestRoute),
-        }
     }
 
     /// Return the active [`ScoringWeights`], falling back to safe defaults
@@ -3437,6 +3415,66 @@ mod tests {
     }
 
     #[test]
+    fn test_initialize_zero_max_routes_fails() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register_contract(None, RouterCore);
+        let client = RouterCoreClient::new(&env, &contract_id);
+        let admin = Address::generate(&env);
+        let result = client.try_initialize(&admin, &Some(0));
+        assert_eq!(result, Err(Ok(RouterError::InvalidRouteName)));
+    }
+
+    #[test]
+    fn test_register_route_fails_once_max_routes_reached() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register_contract(None, RouterCore);
+        let client = RouterCoreClient::new(&env, &contract_id);
+        let admin = Address::generate(&env);
+        client.initialize(&admin, &Some(1));
+
+        client.register_route(
+            &admin,
+            &String::from_str(&env, "a"),
+            &Address::generate(&env),
+            &None,
+        );
+        let result = client.try_register_route(
+            &admin,
+            &String::from_str(&env, "b"),
+            &Address::generate(&env),
+            &None,
+        );
+        assert_eq!(result, Err(Ok(RouterError::TooManyRoutes)));
+    }
+
+    #[test]
+    fn test_set_max_routes_updates_get_max_routes() {
+        let (_env, admin, client) = setup();
+        assert_eq!(client.get_max_routes(), 1_000);
+        client.set_max_routes(&admin, &5);
+        assert_eq!(client.get_max_routes(), 5);
+    }
+
+    #[test]
+    fn test_set_max_routes_rejects_zero() {
+        let (_env, admin, client) = setup();
+        let result = client.try_set_max_routes(&admin, &0);
+        assert_eq!(result, Err(Ok(RouterError::InvalidRouteName)));
+        assert_eq!(client.get_max_routes(), 1_000);
+    }
+
+    #[test]
+    fn test_set_max_routes_rejects_unauthorized_caller() {
+        let (env, _admin, client) = setup();
+        let unauthorized = Address::generate(&env);
+        let result = client.try_set_max_routes(&unauthorized, &5);
+        assert_eq!(result, Err(Ok(RouterError::Unauthorized)));
+        assert_eq!(client.get_max_routes(), 1_000);
+    }
+
+    #[test]
     fn test_update_route_while_paused_succeeds() {
         let (env, admin, client) = setup();
         let name = String::from_str(&env, "oracle");
@@ -3474,6 +3512,18 @@ mod tests {
         );
         client.set_paused(&admin, &false);
         assert_eq!(client.resolve(&name), addr);
+    }
+
+    #[test]
+    fn test_is_paused_reflects_set_paused() {
+        let (_env, admin, client) = setup();
+        assert!(!client.is_paused());
+
+        client.set_paused(&admin, &true);
+        assert!(client.is_paused());
+
+        client.set_paused(&admin, &false);
+        assert!(!client.is_paused());
     }
 
     #[test]
@@ -4353,6 +4403,114 @@ mod tests {
         assert_eq!(retrieved.liquidity_score, 80);
         assert_eq!(retrieved.fee_bps, 30);
         assert_eq!(retrieved.reliability_score, 90);
+    }
+
+    #[test]
+    fn test_scoring_weights_default_to_documented_values() {
+        let (_env, _admin, client) = setup();
+        assert_eq!(client.get_scoring_weights(), DEFAULT_SCORING_WEIGHTS);
+    }
+
+    #[test]
+    fn test_scoring_weights_reject_invalid_values() {
+        let (_env, admin, client) = setup();
+        for weights in [
+            ScoringWeights {
+                liquidity_weight: 1,
+                reliability_weight: 1,
+                fee_divisor: 0,
+            },
+            ScoringWeights {
+                liquidity_weight: -1,
+                reliability_weight: 1,
+                fee_divisor: 10,
+            },
+            ScoringWeights {
+                liquidity_weight: 1,
+                reliability_weight: -1,
+                fee_divisor: 10,
+            },
+        ] {
+            assert_eq!(
+                client.try_set_scoring_weights(&admin, &weights),
+                Err(Ok(RouterError::InvalidScoringWeights))
+            );
+        }
+    }
+
+    #[test]
+    fn test_scoring_weights_change_cached_route_selection() {
+        let (env, admin, client) = setup();
+        let route_a = String::from_str(&env, "route-a");
+        let route_b = String::from_str(&env, "route-b");
+        let addr_a = Address::generate(&env);
+        let addr_b = Address::generate(&env);
+        client.register_route(&admin, &route_a, &addr_a, &None);
+        client.register_route(&admin, &route_b, &addr_b, &None);
+        client.set_route_score(
+            &admin,
+            &route_a,
+            &RouteScore {
+                liquidity_score: 100,
+                fee_bps: 0,
+                reliability_score: 0,
+            },
+        );
+        client.set_route_score(
+            &admin,
+            &route_b,
+            &RouteScore {
+                liquidity_score: 0,
+                fee_bps: 0,
+                reliability_score: 100,
+            },
+        );
+
+        assert_eq!(client.get_scoring_weights(), DEFAULT_SCORING_WEIGHTS);
+        assert_eq!(client.resolve(&route_a), addr_a);
+
+        let custom_weights = ScoringWeights {
+            liquidity_weight: 1,
+            reliability_weight: 2,
+            fee_divisor: 10,
+        };
+        client.set_scoring_weights(&admin, &custom_weights);
+
+        assert_eq!(client.get_scoring_weights(), custom_weights);
+        assert_eq!(client.resolve(&route_a), addr_b);
+    }
+
+    #[test]
+    fn test_scoring_weights_reject_values_above_maximum() {
+        let (env, admin, client) = setup();
+        let too_large = ScoringWeights {
+            liquidity_weight: MAX_SCORING_WEIGHT + 1,
+            reliability_weight: 1,
+            fee_divisor: 10,
+        };
+        assert_eq!(
+            client.try_set_scoring_weights(&admin, &too_large),
+            Err(Ok(RouterError::InvalidScoringWeights))
+        );
+
+        let too_large = ScoringWeights {
+            liquidity_weight: 1,
+            reliability_weight: MAX_SCORING_WEIGHT + 1,
+            fee_divisor: 10,
+        };
+        assert_eq!(
+            client.try_set_scoring_weights(&admin, &too_large),
+            Err(Ok(RouterError::InvalidScoringWeights))
+        );
+
+        let at_max = ScoringWeights {
+            liquidity_weight: MAX_SCORING_WEIGHT,
+            reliability_weight: MAX_SCORING_WEIGHT,
+            fee_divisor: 10,
+        };
+        client.set_scoring_weights(&admin, &at_max);
+        assert_eq!(client.get_scoring_weights(), at_max);
+        let _ = env;
     }
 
     #[test]

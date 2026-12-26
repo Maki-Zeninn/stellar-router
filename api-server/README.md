@@ -4,6 +4,15 @@ Off-chain API server for stellar-router providing transaction simulation and rea
 
 ## Features
 
+### Response compression middleware
+
+HTTP responses are served through `tower-http` `CompressionLayer` with
+content-negotiation based on the client's `Accept-Encoding` header. Supported
+encodings are **gzip**, **br** (Brotli), and **deflate**. The layer only
+compresses compressible content types and skips small/already-compressed
+payloads, reducing bandwidth for JSON route/simulation responses without
+changing response bodies.
+
 ### Transaction Simulation Endpoint (`/simulate`)
 
 Allows developers to preview transaction outcomes before execution.
@@ -139,6 +148,22 @@ docker run -p 8080:8080 \
 | `/ready` | GET | Readiness check — 200 if the upstream Soroban RPC is reachable, 503 otherwise. Use this for traffic-admission decisions. |
 | `/simulate` | POST | Simulate transaction |
 | `/ws` | GET | WebSocket connection for status tracking |
+
+### Route parameters
+
+Parameter names may contain hyphens, e.g. `/users/{user-id}` (Issue #1733).
+`Path<String>` reads a single parameter by position, and
+`Path<HashMap<String, String>>` keys each value by its exact name
+(`params["user-id"]`). To read hyphenated names into a struct, rename the
+field, because a Rust field `user_id` does not match the name `user-id`:
+
+```rust
+#[derive(serde::Deserialize)]
+struct UserPath {
+    #[serde(rename = "user-id")]
+    user_id: String,
+}
+```
 
 ## Reconnection Handling
 

@@ -44,16 +44,27 @@ pub enum DataKey {
 #[contracterror]
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub enum AccessError {
+    /// `initialize` was called but a super-admin is already stored.
     AlreadyInitialized = 1,
+    /// A privileged action was attempted before `initialize` was called.
     NotInitialized = 2,
+    /// The caller is neither the super-admin nor the role's admin.
     Unauthorized = 3,
+    /// The address already has the requested role.
     AlreadyHasRole = 4,
+    /// The requested role does not exist.
     RoleNotFound = 5,
+    /// The target address is blacklisted and cannot receive or use the role.
     Blacklisted = 6,
+    /// An attempt was made to blacklist the super-admin.
     CannotBlacklistAdmin = 7,
+    /// The destination address already has the role being transferred.
     DestinationAlreadyHasRole = 8,
+    /// Adding the parent would create a cycle in the role hierarchy.
     HierarchyCycle = 9,
+    /// A role grant expiry is earlier than the current ledger timestamp.
     InvalidExpiry = 10,
+    /// The role hierarchy exceeds the maximum supported depth.
     HierarchyTooDeep = 11,
     /// The system has reached its `MaxRoles` cap; no new role names may be introduced.
     MaxRolesExceeded = 12,
@@ -814,20 +825,22 @@ impl RouterAccess {
             }
         }
 
-        // Track this role in AllRoles if it's the first time we've seen it
-        Self::track_role_in_all_roles(env, role)?;
-
-        env.storage()
-            .instance()
-            .set(&DataKey::HasRole(role.clone(), account.clone()), &true);
-
-        let mut members: Vec<Address> = env
+        // Issue #1433: every check that can fail must run *before* any
+        // storage write. grant_role_batch records a per-account error and
+        // still returns Ok(result) — it does not roll back writes already
+        // made by this call the way a bare Err from grant_role does — so a
+        // write made here before this point would persist even though the
+        // batch reports the grant as rejected.
+        // Enforce MaxGrantsPerRole before adding a brand-new member. Not
+        // relevant when `account` is already recorded in RoleMembers (a
+        // fresh grant, an expiry update, or a re-grant of a previously
+        // expired assignment all keep the same membership-list entry).
+        let already_a_member: Vec<Address> = env
             .storage()
             .instance()
             .get(&DataKey::RoleMembers(role.clone()))
             .unwrap_or_else(|| Vec::new(env));
-        if !members.iter().any(|a| a == *account) {
-            // Enforce MaxGrantsPerRole before adding a new member.
+        if !already_a_member.iter().any(|a| a == *account) {
             let (_, max_grants) = Self::role_limits_internal(env);
             let current_count: u32 = env
                 .storage()
@@ -837,42 +850,19 @@ impl RouterAccess {
             if current_count >= max_grants {
                 return Err(AccessError::MaxGrantsPerRoleExceeded);
             }
-            members.push_back(account.clone());
-        }
-        env.storage()
-            .instance()
-            .set(&DataKey::RoleMembers(role.clone()), &members);
-
-        // Increment RoleMemberCount when the account transitions from inactive to active.
-        // This covers two cases:
-        //   1. Brand-new grant (no prior assignment).
-        //   2. Re-grant of a previously expired role (raw assignment exists but was inactive).
-        // An expiry update on a live role must NOT increment to avoid double-counting.
-        if !currently_active {
-            let count: u32 = env
-                .storage()
-                .instance()
-                .get::<DataKey, u32>(&DataKey::RoleMemberCount(role.clone()))
-                .unwrap_or(0);
-            env.storage()
-                .instance()
-                .set(&DataKey::RoleMemberCount(role.clone()), &(count + 1));
         }
 
-        let mut roles: Vec<String> = env
-            .storage()
-            .instance()
-            .get(&DataKey::AddressRoles(account.clone()))
-            .unwrap_or_else(|| Vec::new(env));
-        if !roles.iter().any(|r| r == *role) {
-            roles.push_back(role.clone());
-        }
-        env.storage()
-            .instance()
-            .set(&DataKey::AddressRoles(account.clone()), &roles);
+        // Track this role in AllRoles if it's the first time we've seen it.
+        // Last fallible step: MaxRolesExceeded must also be raised before the
+        // grant's own writes below.
+        Self::track_role_in_all_roles(env, role)?;
 
-        let key = DataKey::RoleExpiry(role.clone(), account.clone());
-        env.storage().instance().set(&key, &expiry_timestamp);
+        // Writes HasRole, RoleMembers, AddressRoles and RoleExpiry, and bumps
+        // RoleMemberCount once. `currently_active` covers both brand-new
+        // grants and re-grants of a previously expired role (raw assignment
+        // exists but was inactive); an expiry update on a role that's already
+        // live must not bump RoleMemberCount again, to avoid double-counting.
+        Self::activate_role_grant(env, role, account, expiry_timestamp, currently_active);
 
         env.events().publish(
             (Symbol::new(env, router_common::EVENT_ROLE_GRANTED),),

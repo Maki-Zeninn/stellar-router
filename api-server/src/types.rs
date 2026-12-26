@@ -26,6 +26,10 @@ pub struct SimulateRequest {
     /// Network load in basis points for surge pricing (0–10000)
     #[serde(default)]
     pub network_load_bps: u32,
+    /// Optional route metadata (name, version, expected outputs).
+    /// Note: This field is currently unused and reserved for future use.
+    /// It is accepted for forward compatibility but not yet consumed by the
+    /// simulate handler.
     #[serde(default)]
     pub route_details: Option<RouteDetails>,
     /// Optional transaction ID. When set, the simulation outcome is published
@@ -82,6 +86,7 @@ pub struct FeeEstimate {
     pub surge_multiplier: u32,
     pub high_load: bool,
     pub fee_estimated: bool,
+    pub simulated: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]

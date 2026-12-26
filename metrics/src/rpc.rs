@@ -4,6 +4,8 @@
 //! We use raw `reqwest` + `serde_json` rather than the `stellar-rpc-client`
 //! crate so that this binary has no dependency on the Soroban SDK (which
 //! requires `wasm32` toolchain features and complicates native builds).
+//! Transaction envelopes for `simulateTransaction` are built with the
+//! pure-Rust `stellar-xdr` crate.
 
 use anyhow::{anyhow, Context, Result};
 use reqwest::Client;
@@ -279,34 +281,65 @@ impl SorobanRpcClient {
 ///
 /// We construct the smallest valid `TransactionEnvelope` that wraps an
 /// `InvokeHostFunctionOp` for the given contract / function / args.
+/// `args_xdr` holds each argument as a base64-encoded `ScVal` XDR.
 ///
 /// In practice the Soroban RPC server only needs the operation body to be
 /// correct; the source account, fee, and sequence number are ignored during
-/// simulation.
+/// simulation, so a zero source account and sequence number are used.
+///
+/// The core, middleware, registry and execution scrapes all read contract
+/// state through this path (`scrape_execution` also reads events).
 fn build_invoke_xdr(contract_id: &str, function_name: &str, args_xdr: &[String]) -> Result<String> {
-    // We use the Stellar Horizon / Soroban RPC "friendly" JSON format for
-    // transaction simulation.  The RPC server accepts a JSON object with a
-    // `transaction` field containing a base64-encoded XDR TransactionEnvelope.
-    //
-    // Building a full XDR envelope from scratch without the Stellar SDK is
-    // non-trivial.  Instead we use the `stellar_xdr` crate (already a
-    // transitive dependency of `stellar-rpc-client`) to construct the XDR.
-    //
-    // For simplicity in this implementation we return a placeholder that
-    // signals to the caller that full XDR construction requires the
-    // stellar-xdr crate to be wired up.  The `collector` module uses
-    // `getLedgerEntries` (which does not require XDR transaction building)
-    // as the primary data source, falling back to simulation only when
-    // direct storage key access is not possible.
-    //
-    // A production deployment should replace this with proper XDR construction
-    // using the `stellar-xdr` crate or the Stellar JS SDK via a sidecar.
-    let _ = (contract_id, function_name, args_xdr);
-    Err(anyhow!(
-        "XDR transaction building is not implemented in this reference exporter. \
-         Use getLedgerEntries-based scraping (the default) or integrate the \
-         stellar-xdr crate to build InvokeHostFunction envelopes."
-    ))
+    use stellar_xdr::curr::{
+        HostFunction, InvokeContractArgs, InvokeHostFunctionOp, Limits, Memo, MuxedAccount,
+        Operation, OperationBody, Preconditions, ReadXdr, ScAddress, ScSymbol, ScVal,
+        SequenceNumber, Transaction, TransactionEnvelope, TransactionExt, TransactionV1Envelope,
+        Uint256, VecM, WriteXdr,
+    };
+
+    let contract_address: ScAddress = contract_id
+        .parse()
+        .map_err(|e| anyhow!("invalid contract id {contract_id:?}: {e}"))?;
+    let function_symbol = ScSymbol::try_from(function_name)
+        .map_err(|()| anyhow!("invalid function name {function_name:?}"))?;
+    let args = args_xdr
+        .iter()
+        .map(|arg| {
+            ScVal::from_xdr_base64(arg, Limits::none())
+                .map_err(|e| anyhow!("argument {arg:?} is not a base64 ScVal XDR: {e}"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let operation = Operation {
+        source_account: None,
+        body: OperationBody::InvokeHostFunction(InvokeHostFunctionOp {
+            host_function: HostFunction::InvokeContract(InvokeContractArgs {
+                contract_address,
+                function_name: function_symbol,
+                args: args
+                    .try_into()
+                    .map_err(|e| anyhow!("too many arguments for {function_name}: {e}"))?,
+            }),
+            auth: VecM::default(),
+        }),
+    };
+    let envelope = TransactionEnvelope::Tx(TransactionV1Envelope {
+        tx: Transaction {
+            source_account: MuxedAccount::Ed25519(Uint256([0; 32])),
+            fee: 100,
+            seq_num: SequenceNumber(0),
+            cond: Preconditions::None,
+            memo: Memo::None,
+            operations: vec![operation]
+                .try_into()
+                .map_err(|e| anyhow!("failed to build operation list: {e}"))?,
+            ext: TransactionExt::V0,
+        },
+        signatures: VecM::default(),
+    });
+    envelope
+        .to_xdr_base64(Limits::none())
+        .map_err(|e| anyhow!("failed to encode transaction XDR: {e}"))
 }
 
 // ── Result extraction helpers ─────────────────────────────────────────────────
@@ -661,5 +694,64 @@ mod tests {
         });
         let result = extract_string_vec_from_sim_result(&v).unwrap();
         assert_eq!(result, vec!["oracle", "vault"]);
+    }
+
+    // ── build_invoke_xdr ─────────────────────────────────────────────────────
+
+    use stellar_xdr::curr::{
+        ContractId, Hash, HostFunction, InvokeContractArgs, Limits, OperationBody, ReadXdr,
+        ScAddress, ScSymbol, ScVal, TransactionEnvelope, WriteXdr,
+    };
+
+    fn test_contract_id() -> String {
+        ScAddress::Contract(ContractId(Hash([7; 32]))).to_string()
+    }
+
+    /// Decode an envelope from `build_invoke_xdr` back to its invoke args.
+    fn decode_invoke(xdr: &str) -> InvokeContractArgs {
+        let envelope = TransactionEnvelope::from_xdr_base64(xdr, Limits::none())
+            .expect("build_invoke_xdr returns a valid TransactionEnvelope");
+        let TransactionEnvelope::Tx(envelope) = envelope else {
+            panic!("expected a v1 transaction envelope");
+        };
+        assert_eq!(envelope.tx.operations.len(), 1);
+        let OperationBody::InvokeHostFunction(op) = &envelope.tx.operations[0].body else {
+            panic!("expected an InvokeHostFunction operation");
+        };
+        let HostFunction::InvokeContract(args) = &op.host_function else {
+            panic!("expected an InvokeContract host function");
+        };
+        args.clone()
+    }
+
+    #[test]
+    fn test_build_invoke_xdr_encodes_contract_and_function() {
+        let contract_id = test_contract_id();
+        let xdr = build_invoke_xdr(&contract_id, "get_total_calls", &[]).unwrap();
+
+        let args = decode_invoke(&xdr);
+        assert_eq!(args.contract_address.to_string(), contract_id);
+        assert_eq!(
+            args.function_name,
+            ScSymbol::try_from("get_total_calls").unwrap()
+        );
+        assert!(args.args.is_empty());
+    }
+
+    #[test]
+    fn test_build_invoke_xdr_passes_scval_args_through() {
+        let arg = ScVal::U32(5).to_xdr_base64(Limits::none()).unwrap();
+        let xdr = build_invoke_xdr(&test_contract_id(), "get_route", &[arg]).unwrap();
+
+        assert_eq!(decode_invoke(&xdr).args.to_vec(), vec![ScVal::U32(5)]);
+    }
+
+    #[test]
+    fn test_build_invoke_xdr_rejects_invalid_inputs() {
+        assert!(build_invoke_xdr("not-a-contract", "stats", &[]).is_err());
+        // Symbols are at most 32 bytes.
+        let long_name = "f".repeat(33);
+        assert!(build_invoke_xdr(&test_contract_id(), &long_name, &[]).is_err());
+        assert!(build_invoke_xdr(&test_contract_id(), "stats", &["%%%".to_string()]).is_err());
     }
 }

@@ -49,8 +49,11 @@ pub struct ContractEntry {
 #[contracttype]
 #[derive(Clone, Debug, PartialEq)]
 pub struct BulkRegistrationInput {
+    /// Human-readable name to register the contract under.
     pub name: String,
+    /// The contract address to register.
     pub address: Address,
+    /// Version number; must be non-zero and greater than any existing version for `name`.
     pub version: u32,
 }
 
@@ -123,6 +126,22 @@ enum ConstraintOperator {
     Caret,
     Tilde,
     Exact,
+}
+
+/// A version constraint parsed once from its string form.
+///
+/// Produced by [`RouterRegistry::parse_constraint`] and consumed by
+/// [`RouterRegistry::matches`] so that a constraint string is decoded and
+/// parsed only once per lookup rather than once per candidate version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ParsedConstraint {
+    Gte(u32),
+    Lte(u32),
+    Gt(u32),
+    Lt(u32),
+    Caret(u32),
+    Tilde(u32),
+    Exact(u32),
 }
 
 // ── Contract ──────────────────────────────────────────────────────────────────
@@ -251,6 +270,12 @@ impl RouterRegistry {
         router_common::extend_instance_ttl(&env, INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
         router_common::require_admin_simple!(&env, &caller, &DataKey::Admin, RegistryError)?;
 
+        // Validate the registration (version, duplicates) BEFORE making the
+        // cross-contract health call below. A request that is going to be
+        // rejected anyway must not pay the cost of — or risk the side
+        // effects of — invoking the target contract (issue #1445).
+        Self::validate_registration(&env, &name, &address, version)?;
+
         if let Some(fn_sym) = health_fn {
             // SECURITY (issue #828): `try_invoke_contract` is a real
             // cross-contract call — not a read-only simulation — so the
@@ -339,7 +364,31 @@ impl RouterRegistry {
                     );
                     return Ok(result);
                 }
-                if let Err(err) = Self::validate_registration(&env, &entry.name, entry.version) {
+                // #1443: also reject a version that is not strictly greater
+                // than the highest version already accepted for this name
+                // earlier in the same batch. `validate_registration` alone
+                // only compares against storage, so two entries for the same
+                // name within one fail_fast batch (e.g. (x,2) then (x,1))
+                // would otherwise both pass and break the ascending
+                // `Versions` invariant.
+                let highest_in_batch = seen
+                    .iter()
+                    .filter(|(n, _)| n == &entry.name)
+                    .map(|(_, v)| v)
+                    .max();
+                if let Some(highest) = highest_in_batch {
+                    if entry.version <= highest {
+                        result.record_failure(
+                            idx,
+                            Self::registry_error_to_batch(&env, RegistryError::InvalidVersion),
+                        );
+                        Self::emit_bulk_register_completed(&env, &caller, &result);
+                        return Ok(result);
+                    }
+                }
+                if let Err(err) =
+                    Self::validate_registration(&env, &entry.name, &entry.address, entry.version)
+                {
                     result.record_failure(idx, Self::registry_error_to_batch(&env, err));
                     Self::emit_bulk_register_completed(&env, &caller, &result);
                     return Ok(result);
@@ -359,7 +408,8 @@ impl RouterRegistry {
         } else {
             for (index, entry) in entries.iter().enumerate() {
                 let idx = index as u32;
-                match Self::validate_registration(&env, &entry.name, entry.version) {
+                match Self::validate_registration(&env, &entry.name, &entry.address, entry.version)
+                {
                     Ok(()) => match Self::register_entry(
                         &env,
                         &caller,
@@ -497,9 +547,13 @@ impl RouterRegistry {
             return Err(RegistryError::NotFound);
         }
 
+        // Parse the constraint once up front so the descending-order loop
+        // below only performs a cheap comparison per candidate version.
+        let parsed = Self::parse_constraint(&constraint_str)?;
+
         // Find the latest matching non-deprecated version, walking newest-first.
         let (found, any_constraint_match) = Self::latest_matching(&env, &name, &versions, |v| {
-            Self::version_matches_constraint(v, &constraint_str)
+            Ok(Self::matches(v, &parsed))
         })?;
         match found {
             Some(entry) => Ok(entry),
@@ -854,7 +908,7 @@ impl RouterRegistry {
     fn registry_error_to_batch(env: &Env, err: RegistryError) -> router_common::BatchItemError {
         match err {
             RegistryError::AlreadyRegistered => router_common::BatchItemError::AlreadyExists,
-            RegistryError::InvalidVersion => router_common::BatchItemError::InvalidName,
+            RegistryError::InvalidVersion => router_common::BatchItemError::InvalidMetadata,
             RegistryError::Unauthorized => router_common::BatchItemError::Unauthorized,
             RegistryError::InvalidConstraint => router_common::BatchItemError::InvalidMetadata,
             RegistryError::NotInitialized => router_common::BatchItemError::Custom(
@@ -887,7 +941,15 @@ impl RouterRegistry {
         }
     }
 
-    fn validate_registration(env: &Env, name: &String, version: u32) -> Result<(), RegistryError> {
+    fn validate_registration(
+        env: &Env,
+        name: &String,
+        address: &Address,
+        version: u32,
+    ) -> Result<(), RegistryError> {
+        if !router_common::validate_contract_name(name) {
+            return Err(RegistryError::InvalidName);
+        }
         if version == 0 {
             return Err(RegistryError::InvalidVersion);
         }
@@ -904,6 +966,18 @@ impl RouterRegistry {
                 return Err(RegistryError::InvalidVersion);
             }
         }
+        // Reject re-registration of an address that already maps to a
+        // different name, so the reverse-lookup index is never silently
+        // overwritten (issue #1022).
+        if let Some((existing_name, _existing_version)) = env
+            .storage()
+            .instance()
+            .get::<_, (String, u32)>(&DataKey::AddressIndex(address.clone()))
+        {
+            if existing_name != *name {
+                return Err(RegistryError::AlreadyRegistered);
+            }
+        }
         Ok(())
     }
 
@@ -914,7 +988,7 @@ impl RouterRegistry {
         address: Address,
         version: u32,
     ) -> Result<(), RegistryError> {
-        Self::validate_registration(env, &name, version)?;
+        Self::validate_registration(env, &name, &address, version)?;
         Self::write_entry(env, caller, name, address, version);
         Ok(())
     }
@@ -1084,7 +1158,7 @@ impl RouterRegistry {
     fn validate_constraint(constraint: &String) -> Result<(), RegistryError> {
         let (buf, len) = Self::constraint_str_buf(constraint)?;
         let s = core::str::from_utf8(&buf[..len]).map_err(|_| RegistryError::InvalidConstraint)?;
-        Self::parse_constraint(s).map(|_| ())
+        Self::parse_constraint_str(s).map(|_| ())
     }
 
     /// Parse a constraint string into its operator prefix and numeric value.
@@ -1092,9 +1166,9 @@ impl RouterRegistry {
     /// This is the single source of truth for the constraint grammar
     /// (`>=X`, `<=X`, `>X`, `<X`, `^X`, `~X`, or an exact version `X`),
     /// shared by [`validate_constraint`](Self::validate_constraint) and
-    /// [`version_matches_constraint`](Self::version_matches_constraint) so a
-    /// grammar change only needs to be made in one place.
-    fn parse_constraint(s: &str) -> Result<(ConstraintOperator, u32), RegistryError> {
+    /// [`parse_constraint`](Self::parse_constraint) so a grammar change only
+    /// needs to be made in one place.
+    fn parse_constraint_str(s: &str) -> Result<(ConstraintOperator, u32), RegistryError> {
         let (op, num_part) = if let Some(rest) = s.strip_prefix(">=") {
             (ConstraintOperator::Gte, rest)
         } else if let Some(rest) = s.strip_prefix("<=") {
@@ -1116,25 +1190,49 @@ impl RouterRegistry {
         Ok((op, value))
     }
 
+    /// Parse a `soroban_sdk::String` constraint into a [`ParsedConstraint`].
+    ///
+    /// Copies the constraint into a stack buffer once and delegates to the
+    /// shared grammar parser, so callers that evaluate many candidate
+    /// versions against the same constraint can parse it a single time.
+    fn parse_constraint(constraint: &String) -> Result<ParsedConstraint, RegistryError> {
+        let (buf, len) = Self::constraint_str_buf(constraint)?;
+        let constraint_str =
+            core::str::from_utf8(&buf[..len]).map_err(|_| RegistryError::InvalidConstraint)?;
+        let (op, base) = Self::parse_constraint_str(constraint_str)?;
+        Ok(match op {
+            ConstraintOperator::Gte => ParsedConstraint::Gte(base),
+            ConstraintOperator::Lte => ParsedConstraint::Lte(base),
+            ConstraintOperator::Gt => ParsedConstraint::Gt(base),
+            ConstraintOperator::Lt => ParsedConstraint::Lt(base),
+            ConstraintOperator::Caret => ParsedConstraint::Caret(base),
+            ConstraintOperator::Tilde => ParsedConstraint::Tilde(base),
+            ConstraintOperator::Exact => ParsedConstraint::Exact(base),
+        })
+    }
+
+    /// Cheap comparison of a candidate `version` against an already-parsed
+    /// constraint. Performs no allocation, copying or parsing.
+    fn matches(version: u32, parsed: &ParsedConstraint) -> bool {
+        match *parsed {
+            ParsedConstraint::Gte(base) => version >= base,
+            ParsedConstraint::Lte(base) => version <= base,
+            ParsedConstraint::Gt(base) => version > base,
+            ParsedConstraint::Lt(base) => version < base,
+            // Versions are flat integers, so caret and tilde both reduce to an
+            // exact match (see the `ConstraintOperator` doc).
+            ParsedConstraint::Caret(base)
+            | ParsedConstraint::Tilde(base)
+            | ParsedConstraint::Exact(base) => version == base,
+        }
+    }
+
     fn version_matches_constraint(
         version: u32,
         constraint: &String,
     ) -> Result<bool, RegistryError> {
-        let (buf, len) = Self::constraint_str_buf(constraint)?;
-        let constraint_str =
-            core::str::from_utf8(&buf[..len]).map_err(|_| RegistryError::InvalidConstraint)?;
-        let (op, base) = Self::parse_constraint(constraint_str)?;
-        Ok(match op {
-            ConstraintOperator::Gte => version >= base,
-            ConstraintOperator::Lte => version <= base,
-            ConstraintOperator::Gt => version > base,
-            ConstraintOperator::Lt => version < base,
-            // Versions are flat integers, so caret and tilde both reduce to an
-            // exact match (see the `ConstraintOperator` doc).
-            ConstraintOperator::Caret | ConstraintOperator::Tilde | ConstraintOperator::Exact => {
-                version == base
-            }
-        })
+        let parsed = Self::parse_constraint(constraint)?;
+        Ok(Self::matches(version, &parsed))
     }
 }
 
@@ -1346,11 +1444,34 @@ mod tests {
     }
 
     #[test]
+    fn test_unauthorized_deprecate_fails() {
+        let (env, admin, client) = setup();
+        let name = String::from_str(&env, "oracle");
+        let addr = Address::generate(&env);
+        client.register(&admin, &name, &addr, &1);
+        let attacker = Address::generate(&env);
+        let result = client.try_deprecate(&attacker, &name, &1, &None::<String>);
+        assert_eq!(result, Err(Ok(RegistryError::Unauthorized)));
+    }
+
+    #[test]
     fn test_transfer_admin() {
         let (env, admin, client) = setup();
         let new_admin = Address::generate(&env);
         client.transfer_admin(&admin, &new_admin);
         assert_eq!(client.admin(), new_admin);
+    }
+
+    #[test]
+    fn test_old_admin_loses_access_after_transfer() {
+        let (env, admin, client) = setup();
+        let new_admin = Address::generate(&env);
+        client.transfer_admin(&admin, &new_admin);
+
+        let name = String::from_str(&env, "oracle");
+        let addr = Address::generate(&env);
+        let result = client.try_register(&admin, &name, &addr, &1);
+        assert_eq!(result, Err(Ok(RegistryError::Unauthorized)));
     }
 
     #[test]
@@ -1543,6 +1664,26 @@ mod tests {
     }
 
     #[test]
+    fn test_deprecate_many_fail_fast_stops_early() {
+        let (env, admin, client) = setup();
+        let name = String::from_str(&env, "oracle");
+        let (a1, a2) = (Address::generate(&env), Address::generate(&env));
+        client.register(&admin, &name, &a1, &1);
+        client.register(&admin, &name, &a2, &2);
+
+        let entries = vec![
+            &env,
+            (name.clone(), 99u32, None), // fails: VersionNotFound
+            (name.clone(), 1u32, None),  // would succeed, but should never run
+        ];
+        let result = client.deprecate_many(&admin, &entries, &true);
+        assert_eq!(result.successes.len(), 0);
+        assert_eq!(result.failures.len(), 1);
+        // version 1 must remain non-deprecated since processing stopped at index 0
+        assert!(!client.get(&name, &1).deprecated);
+    }
+
+    #[test]
     fn test_bulk_register_all_succeed() {
         let (env, admin, client) = setup();
         let name = String::from_str(&env, "oracle");
@@ -1598,7 +1739,7 @@ mod tests {
         assert_eq!(result.failures.len(), 2);
         assert_eq!(
             result.failures.get(0).unwrap().error,
-            router_common::BatchItemError::InvalidName
+            router_common::BatchItemError::InvalidMetadata
         );
         assert_eq!(
             result.failures.get(1).unwrap().error,
@@ -2085,6 +2226,21 @@ mod tests {
     }
 
     #[test]
+    fn test_register_same_address_under_different_name_rejected() {
+        let (env, admin, client) = setup();
+        let name1 = String::from_str(&env, "oracle");
+        let name2 = String::from_str(&env, "vault");
+        let addr = Address::generate(&env);
+        client.register(&admin, &name1, &addr, &1);
+        let result = client.try_register(&admin, &name2, &addr, &1);
+        assert_eq!(result, Err(Ok(RegistryError::AlreadyRegistered)));
+        // The original reverse-lookup mapping must be intact.
+        let entry = client.get_entry_by_address(&addr).unwrap();
+        assert_eq!(entry.name, name1);
+        assert_eq!(entry.version, 1);
+    }
+
+    #[test]
     fn test_deprecate_stores_reason() {
         let (env, admin, client) = setup();
         let name = String::from_str(&env, "oracle");
@@ -2406,5 +2562,320 @@ mod tests {
         // "<=2" returns highest non-deprecated version ≤ 2 → version 2
         let result = client.get_latest_with_constraint(&name, &Some(String::from_str(&env, "<=2")));
         assert_eq!(result.version, 2);
+    }
+
+    // ── register_with_check validates before the health call (#1445) ──────────
+
+    /// A target whose `health` panics — used to prove that `health` is never
+    /// actually invoked when the registration itself is invalid. If the
+    /// implementation under test ever reached the cross-contract call before
+    /// validating, this test would fail with a panic rather than observing
+    /// the expected typed error.
+    #[contract]
+    pub struct MockPanicHealthContract;
+
+    #[contractimpl]
+    impl MockPanicHealthContract {
+        pub fn health(_env: Env) {
+            panic!("health must not be invoked before registration validates");
+        }
+    }
+
+    #[test]
+    fn test_register_with_check_invalid_version_skips_health_call() {
+        let (env, admin, client) = setup();
+        let mock_id = env.register_contract(None, MockPanicHealthContract);
+        let name = String::from_str(&env, "oracle");
+        let health_fn = Symbol::new(&env, "health");
+
+        // version 0 is invalid and must be rejected BEFORE the health call,
+        // otherwise the panicking `health` would unwind this test instead of
+        // producing InvalidVersion.
+        let result =
+            client.try_register_with_check(&admin, &name, &mock_id, &0, &Some(health_fn));
+        assert_eq!(result, Err(Ok(RegistryError::InvalidVersion)));
+    }
+
+    #[test]
+    fn test_register_with_check_already_registered_skips_health_call() {
+        let (env, admin, client) = setup();
+        let mock_id = env.register_contract(None, MockPanicHealthContract);
+        let name = String::from_str(&env, "oracle");
+        client.register(&admin, &name, &mock_id, &1);
+
+        let health_fn = Symbol::new(&env, "health");
+        // Re-registering the same (name, version) must be rejected as
+        // AlreadyRegistered before the health call, not ContractUnreachable
+        // or a panic from the target.
+        let result =
+            client.try_register_with_check(&admin, &name, &mock_id, &1, &Some(health_fn));
+        assert_eq!(result, Err(Ok(RegistryError::AlreadyRegistered)));
+    }
+
+    // ── bulk_register fail_fast event + ordering fixes (#1444, #1443) ─────────
+
+    #[test]
+    fn test_bulk_register_fail_fast_duplicate_emits_bulk_register_completed_event() {
+        // Issue #1444: the intra-batch-duplicate early return must still
+        // emit exactly one bulk_register_completed event, same as the
+        // validate_registration early-return path already did.
+        let (env, admin, client) = setup();
+        let name = String::from_str(&env, "oracle");
+        let addr = Address::generate(&env);
+        let entries = vec![
+            &env,
+            BulkRegistrationInput {
+                name: name.clone(),
+                address: addr.clone(),
+                version: 1,
+            },
+            BulkRegistrationInput {
+                name: name.clone(),
+                address: addr.clone(),
+                version: 1,
+            },
+        ];
+        let result = client.bulk_register(&admin, &entries, &true);
+        assert_eq!(result.successes.len(), 0);
+        assert_eq!(result.failures.len(), 1);
+        assert_eq!(result.failures.get(0).unwrap().index, 1);
+        assert_eq!(
+            result.failures.get(0).unwrap().error,
+            router_common::BatchItemError::AlreadyExists
+        );
+
+        let event = env.events().all().last().unwrap().clone();
+        assert_eq!(event.0, client.address);
+        assert_eq!(
+            event.1,
+            vec![
+                &env,
+                Symbol::new(&env, router_common::EVENT_BULK_REGISTER_COMPLETED).into_val(&env)
+            ]
+        );
+        let (caller, op, successes, failures): (Address, String, u32, u32) =
+            event.2.into_val(&env);
+        assert_eq!(caller, admin);
+        assert_eq!(op, String::from_str(&env, "bulk_register"));
+        assert_eq!(successes, 0);
+        assert_eq!(failures, 1);
+    }
+
+    #[test]
+    fn test_bulk_register_fail_fast_rejects_out_of_order_versions() {
+        // Issue #1443: within one fail_fast batch, a lower version for the
+        // same name appearing after a higher one must be rejected with
+        // InvalidVersion, and nothing from the batch may be written.
+        let (env, admin, client) = setup();
+        let name = String::from_str(&env, "oracle");
+        let entries = vec![
+            &env,
+            BulkRegistrationInput {
+                name: name.clone(),
+                address: Address::generate(&env),
+                version: 2,
+            },
+            BulkRegistrationInput {
+                name: name.clone(),
+                address: Address::generate(&env),
+                version: 1,
+            },
+        ];
+        let result = client.bulk_register(&admin, &entries, &true);
+        assert_eq!(result.successes.len(), 0);
+        assert_eq!(result.failures.len(), 1);
+        assert_eq!(result.failures.get(0).unwrap().index, 1);
+        assert_eq!(
+            result.failures.get(0).unwrap().error,
+            router_common::BatchItemError::InvalidMetadata
+        );
+        // Nothing should have been written: fail_fast only writes in the
+        // second loop, which never runs once pre-validation fails.
+        assert!(client.versions(&name).is_empty());
+    }
+
+    // ── Issue #1643: contract name validation ────────────────────────────────
+
+    /// Builds a `soroban_sdk::String` of `len` `'a'` bytes.
+    fn long_name(env: &Env, len: u32) -> String {
+        let mut buf = [b'a'; 128];
+        let n = len as usize;
+        assert!(n <= buf.len());
+        String::from_bytes(env, &buf[..n])
+    }
+
+    #[test]
+    fn test_register_rejects_empty_name() {
+        let (env, admin, client) = setup();
+        let name = String::from_str(&env, "");
+        let addr = Address::generate(&env);
+        let result = client.try_register(&admin, &name, &addr, &1);
+        assert_eq!(result, Err(Ok(RegistryError::InvalidName)));
+        assert!(client.get_all_names().is_empty());
+    }
+
+    #[test]
+    fn test_register_rejects_whitespace_only_name() {
+        let (env, admin, client) = setup();
+        let addr = Address::generate(&env);
+        for ws in [" ", "   ", "\t", "\n"] {
+            let name = String::from_str(&env, ws);
+            let result = client.try_register(&admin, &name, &addr, &1);
+            assert_eq!(
+                result,
+                Err(Ok(RegistryError::InvalidName)),
+                "whitespace-only name {:?} must be rejected",
+                ws
+            );
+        }
+        assert!(client.get_all_names().is_empty());
+    }
+
+    #[test]
+    fn test_register_rejects_over_long_name() {
+        let (env, admin, client) = setup();
+        let addr = Address::generate(&env);
+        // 64 bytes is the maximum accepted length; 65 must be rejected.
+        let name = long_name(&env, 65);
+        let result = client.try_register(&admin, &name, &addr, &1);
+        assert_eq!(result, Err(Ok(RegistryError::InvalidName)));
+        assert!(client.get_all_names().is_empty());
+    }
+
+    #[test]
+    fn test_register_rejects_control_characters_in_name() {
+        let (env, admin, client) = setup();
+        let addr = Address::generate(&env);
+        for bad in ["oracle\x00", "oracle\x01", "ora\x7fcle", "oracle!"] {
+            let name = String::from_str(&env, bad);
+            let result = client.try_register(&admin, &name, &addr, &1);
+            assert_eq!(
+                result,
+                Err(Ok(RegistryError::InvalidName)),
+                "name {:?} must be rejected",
+                bad
+            );
+        }
+        assert!(client.get_all_names().is_empty());
+    }
+
+    #[test]
+    fn test_register_accepts_valid_names() {
+        let (env, admin, client) = setup();
+        let addr = Address::generate(&env);
+        for good in ["oracle", "my-contract", "my/contract", "A1_b9", "x"] {
+            let name = String::from_str(&env, good);
+            let result = client.try_register(&admin, &name, &addr, &1);
+            assert_eq!(result, Ok(Ok(())), "name {:?} must be accepted", good);
+        }
+        // Exactly 64 bytes is still valid.
+        let max_name = long_name(&env, 64);
+        assert_eq!(client.try_register(&admin, &max_name, &addr, &1), Ok(Ok(())));
+    }
+
+    #[test]
+    fn test_register_with_check_rejects_invalid_names() {
+        let (env, admin, client) = setup();
+        let addr = Address::generate(&env);
+        let over_long = long_name(&env, 65);
+        let cases = [
+            String::from_str(&env, ""),
+            String::from_str(&env, "   "),
+            over_long,
+            String::from_str(&env, "oracle\x00"),
+        ];
+        for name in cases.iter() {
+            let result =
+                client.try_register_with_check(&admin, name, &addr, &1, &None::<Symbol>);
+            assert_eq!(result, Err(Ok(RegistryError::InvalidName)));
+        }
+        assert!(client.get_all_names().is_empty());
+    }
+
+    #[test]
+    fn test_register_with_check_accepts_valid_name() {
+        let (env, admin, client) = setup();
+        let addr = Address::generate(&env);
+        let name = String::from_str(&env, "oracle");
+        let result = client.try_register_with_check(&admin, &name, &addr, &1, &None::<Symbol>);
+        assert_eq!(result, Ok(Ok(())));
+        assert_eq!(client.get(&name, &1).address, addr);
+    }
+
+    #[test]
+    fn test_bulk_register_rejects_invalid_names_per_item() {
+        let (env, admin, client) = setup();
+        let over_long = long_name(&env, 65);
+        let entries = vec![
+            &env,
+            BulkRegistrationInput {
+                name: String::from_str(&env, ""),
+                address: Address::generate(&env),
+                version: 1,
+            },
+            BulkRegistrationInput {
+                name: String::from_str(&env, "   "),
+                address: Address::generate(&env),
+                version: 1,
+            },
+            BulkRegistrationInput {
+                name: over_long,
+                address: Address::generate(&env),
+                version: 1,
+            },
+            BulkRegistrationInput {
+                name: String::from_str(&env, "oracle\x00"),
+                address: Address::generate(&env),
+                version: 1,
+            },
+            BulkRegistrationInput {
+                name: String::from_str(&env, "oracle"),
+                address: Address::generate(&env),
+                version: 1,
+            },
+        ];
+        let result = client.bulk_register(&admin, &entries, &false);
+        assert_eq!(result.successes.len(), 1);
+        assert_eq!(result.successes.get(0).unwrap().index, 4);
+        assert_eq!(result.failures.len(), 4);
+        for i in 0..4u32 {
+            assert_eq!(result.failures.get(i).unwrap().index, i);
+            assert_eq!(
+                result.failures.get(i).unwrap().error,
+                router_common::BatchItemError::InvalidName
+            );
+        }
+        // Only the valid name was persisted.
+        let names = client.get_all_names();
+        assert_eq!(names.len(), 1);
+        assert_eq!(names.get(0).unwrap(), String::from_str(&env, "oracle"));
+    }
+
+    #[test]
+    fn test_bulk_register_fail_fast_rejects_invalid_name() {
+        let (env, admin, client) = setup();
+        let entries = vec![
+            &env,
+            BulkRegistrationInput {
+                name: String::from_str(&env, "oracle"),
+                address: Address::generate(&env),
+                version: 1,
+            },
+            BulkRegistrationInput {
+                name: String::from_str(&env, ""),
+                address: Address::generate(&env),
+                version: 1,
+            },
+        ];
+        let result = client.bulk_register(&admin, &entries, &true);
+        assert_eq!(result.successes.len(), 0);
+        assert_eq!(result.failures.len(), 1);
+        assert_eq!(result.failures.get(0).unwrap().index, 1);
+        assert_eq!(
+            result.failures.get(0).unwrap().error,
+            router_common::BatchItemError::InvalidName
+        );
+        // fail_fast writes nothing once pre-validation fails.
+        assert!(client.get_all_names().is_empty());
     }
 }
