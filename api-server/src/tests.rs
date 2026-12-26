@@ -590,15 +590,12 @@ fn make_event(tx_id: &str, status: TransactionStatus) -> TransactionStatusEvent 
 
 // ── Inactivity timeout ────────────────────────────────────────────────────────
 
-/// Verify that the 5-minute inactivity timeout constant is defined and is
-/// exactly 300 seconds. The WebSocket handler should use this value when
-/// deciding to close idle connections.
+/// Verify that the WebSocket idle timeout constant is exactly 60 seconds.
+/// The WebSocket handler uses this value when deciding to close idle
+/// connections.
 #[test]
-fn test_websocket_inactivity_timeout_is_300_seconds() {
-    // The timeout is enforced in the websocket handler via tokio::time::timeout.
-    // We verify the documented contract: 5 minutes = 300 seconds.
-    const EXPECTED_TIMEOUT_SECS: u64 = 300;
-    assert_eq!(EXPECTED_TIMEOUT_SECS, 5 * 60);
+fn websocket_idle_timeout_is_60_seconds() {
+    assert_eq!(crate::websocket::IDLE_TIMEOUT.as_secs(), 60);
 }
 
 // ── Subscribe / unsubscribe tracking (reconnection model) ─────────────────────
@@ -837,6 +834,34 @@ async fn test_independent_tx_id_streams_do_not_interfere() {
 }
 
 // ── Connection limit ──────────────────────────────────────────────────────────
+
+/// `try_acquire_ws_connection` must accept exactly `MAX_WS_CONNECTIONS`
+/// connections and reject the next one.
+#[test]
+fn try_acquire_ws_connection_respects_max_connections() {
+    let state = ws_app_state();
+    for _ in 0..crate::state::MAX_WS_CONNECTIONS {
+        assert!(state.try_acquire_ws_connection());
+    }
+    assert!(
+        !state.try_acquire_ws_connection(),
+        "should be rejected once at the limit"
+    );
+}
+
+/// Releasing a connection slot must make it available for a new connection.
+#[test]
+fn release_ws_connection_frees_a_slot() {
+    let state = ws_app_state();
+    for _ in 0..crate::state::MAX_WS_CONNECTIONS {
+        assert!(state.try_acquire_ws_connection());
+    }
+    state.release_ws_connection();
+    assert!(
+        state.try_acquire_ws_connection(),
+        "a released slot should be reusable"
+    );
+}
 
 /// The broadcast channel is created with capacity 1000. Verify that the
 /// configured capacity is sufficient for typical connection loads.
@@ -1278,24 +1303,174 @@ async fn test_simulate_i64_max_amount_at_surge_returns_non_negative_fee() {
 // route tracing, and deprecation headers ─────────────────────────────────────
 
 #[tokio::test]
-async fn test_route_body_limit_override_returns_413() {
-    let rate_limiter = RateLimiter::new(RateLimitConfig::default());
-    let state = AppState::new(
-        "http://localhost:1".to_string(),
-        "".to_string(),
-        "".to_string(),
-        rate_limiter,
-        10,
-        false,
+async fn test_case_insensitive_route_matching_enabled() {
+    let app = Router::new()
+        .route("/Users", get(|| async { "users" }))
+        .layer(axum::middleware::from_fn(crate::case_insensitive_path_middleware));
+
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/users")
+// ── Issue #1772: route constraint validation tests ────────────────────────────
+
+/// Helper: build a router with a single route constrained by a UUID path
+/// parameter, mirroring how route constraints are registered in production.
+fn uuid_constraint_app() -> Router {
+    Router::new().route(
+        "/items/{id}",
+        get(|axum::extract::Path(id): axum::extract::Path<String>| async move {
+            if crate::is_valid_uuid_param(&id) {
+                (StatusCode::OK, "ok")
+            } else {
+                (StatusCode::BAD_REQUEST, "invalid uuid")
+            }
+        }),
     )
-    .limit_body("/simulate", "32")
-    .unwrap();
-    let app = crate::build_app(state, &[]);
-    let body = json!({
-        "target": VALID_CONTRACT_ID,
-        "function": "transfer",
-        "amount": 1_000_000,
-    });
+}
+
+/// Helper: build a router with a single route constrained by a numeric path
+/// parameter.
+fn numeric_constraint_app() -> Router {
+    Router::new().route(
+        "/orders/{id}",
+        get(|axum::extract::Path(id): axum::extract::Path<String>| async move {
+            match id.parse::<u64>() {
+                Ok(_) => (StatusCode::OK, "ok"),
+                Err(_) => (StatusCode::BAD_REQUEST, "invalid number"),
+            }
+        }),
+    )
+}
+
+/// Helper: build a router with a single route constrained by a regex path
+/// parameter (lowercase alphanumeric slugs only).
+fn regex_constraint_app() -> Router {
+    Router::new().route(
+        "/slugs/{slug}",
+        get(|axum::extract::Path(slug): axum::extract::Path<String>| async move {
+            let re = regex::Regex::new(r"^[a-z0-9-]+$").unwrap();
+            if re.is_match(&slug) {
+                (StatusCode::OK, "ok")
+            } else {
+                (StatusCode::BAD_REQUEST, "invalid slug")
+            }
+        }),
+    )
+}
+
+/// Helper: build a router with a single route constrained by a custom
+/// constraint (must start with "tx_" and be at most 32 chars).
+fn custom_constraint_app() -> Router {
+    Router::new().route(
+        "/custom/{value}",
+        get(|axum::extract::Path(value): axum::extract::Path<String>| async move {
+            let valid = value.starts_with("tx_") && value.len() <= 32;
+            if valid {
+                (StatusCode::OK, "ok")
+            } else {
+                (StatusCode::BAD_REQUEST, "invalid custom value")
+            }
+        }),
+    )
+}
+
+#[tokio::test]
+async fn test_uuid_constraint_accepts_valid_uuid() {
+    let app = uuid_constraint_app();
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/items/550e8400-e29b-41d4-a716-446655440000")
+// ── Issue #1730: UUID constraints must accept every valid UUID format ────────
+
+#[test]
+fn test_uuid_param_accepts_all_valid_formats() {
+    use crate::is_valid_uuid_param;
+
+    for valid in [
+        "550e8400-e29b-41d4-a716-446655440000",
+        "550E8400-E29B-41D4-A716-446655440000",
+        "550E8400-e29b-41D4-a716-446655440000",
+        "{550e8400-e29b-41d4-a716-446655440000}",
+        "{550E8400-E29B-41D4-A716-446655440000}",
+        "550e8400e29b41d4a716446655440000",
+        "urn:uuid:550e8400-e29b-41d4-a716-446655440000",
+    ] {
+        assert!(is_valid_uuid_param(valid), "{valid:?} must be accepted");
+    }
+    for invalid in [
+        "",
+        "not-a-uuid",
+        "550e8400-e29b-41d4-a716",
+        "{550e8400-e29b-41d4-a716-446655440000",
+        " 550e8400-e29b-41d4-a716-446655440000",
+        "zzzzzzzz-zzzz-zzzz-zzzz-zzzzzzzzzzzz",
+    ] {
+        assert!(!is_valid_uuid_param(invalid), "{invalid:?} must be rejected");
+    }
+}
+
+#[tokio::test]
+async fn test_uuid_constraint_accepts_uppercase_and_braced_uuids() {
+    let app = uuid_constraint_app();
+    for valid in [
+        "550E8400-E29B-41D4-A716-446655440000",
+        "%7B550e8400-e29b-41d4-a716-446655440000%7D",
+        "%7B550E8400-E29B-41D4-A716-446655440000%7D",
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/items/{valid}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{valid:?} must be accepted");
+    }
+}
+
+// ── Issue #1779: duplicate route names must be rejected at registration time
+
+#[test]
+fn test_duplicate_route_name_is_rejected_at_registration() {
+    let mut registry = crate::route_registry::RouteRegistry::new();
+
+    registry
+        .register("/users", "get_users")
+        .expect("first registration of `get_users` should succeed");
+
+    let err = registry
+        .register("/admins", "get_users")
+        .expect_err("registering a second route with the same name must fail");
+
+    let msg = err.to_string();
+    assert!(
+        msg.contains("get_users"),
+        "error should mention the colliding route name, got: {msg}"
+    );
+}
+
+// ── Issue #1783: a panic in route middleware must become a 500, not a crash
+
+#[tokio::test]
+async fn test_middleware_panic_is_converted_to_500() {
+    use axum::middleware;
+
+    async fn panicking_middleware(
+        _req: Request<Body>,
+        _next: middleware::Next,
+    ) -> axum::response::Response {
+        panic!("boom from middleware");
+    }
+
+    let app = Router::new()
+        .route("/boom", get(|| async { "ok" }))
+        .layer(middleware::from_fn(panicking_middleware))
+        .layer(middleware::from_fn(crate::panic_catch_middleware));
 
     let resp = app
         .oneshot(
@@ -1404,4 +1579,298 @@ async fn test_traceparent_is_propagated_to_response_header() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(resp.headers()["x-trace-id"], trace_id);
+}
+
+// ── Issue #1725: per-route rate limiting ──────────────────────────────────────
+
+/// A route with its own cap is rejected with 429 once that cap is used up,
+/// while other routes keep working under the global limit.
+#[tokio::test]
+async fn test_route_rate_limit_caps_only_its_route() {
+    let rate_limiter = RateLimiter::new(RateLimitConfig::default()).with_route_limit("/health", 2);
+    let state = AppState::new(
+        "http://localhost:1".to_string(),
+        "".to_string(),
+        "".to_string(),
+        rate_limiter,
+        10,
+        false,
+    );
+    let app = crate::build_app(state, &[]);
+
+    let get = |uri: &'static str| {
+        let app = app.clone();
+        async move {
+            app.oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap()
+        }
+    };
+
+    for _ in 0..2 {
+        let resp = get("/health").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers()["x-rate-limit-limit"], "2");
+    }
+    let limited = get("/health").await;
+    assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(limited.headers()["x-rate-limit-limit"], "2");
+    assert!(limited.headers().contains_key("retry-after"));
+
+    let other = get("/openapi.json").await;
+    assert_eq!(other.status(), StatusCode::OK);
+    assert_eq!(other.headers()["x-rate-limit-limit"], "100");
+// ── Issue #1731: nested route-group prefixes must concatenate ────────────────
+
+#[test]
+fn test_join_route_prefix_concatenates_nested_prefixes() {
+    use crate::join_route_prefix;
+
+    assert_eq!(
+        join_route_prefix(&join_route_prefix("/api", "/v1"), "/users"),
+        "/api/v1/users"
+    );
+    // Missing, trailing and doubled slashes do not change the result.
+    assert_eq!(join_route_prefix("api/", "v1/"), "/api/v1");
+    assert_eq!(join_route_prefix("/api//", "//users"), "/api/users");
+    assert_eq!(join_route_prefix("", ""), "/");
+    assert_eq!(join_route_prefix("/", "/users"), "/users");
+}
+
+#[tokio::test]
+async fn test_nested_route_groups_register_route_at_combined_prefix() {
+    use crate::nest_route_group;
+
+    let v1: Router = Router::new().route("/users", get(|| async { "users" }));
+    let api = nest_route_group(Router::new(), "/v1/", v1);
+    let app = nest_route_group(Router::new(), "/api", api);
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/users")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(&bytes[..], b"users");
+
+    // The route is not reachable under only one of the prefixes.
+    for wrong in ["/users", "/v1/users", "/api/users"] {
+        let resp = app
+            .clone()
+            .oneshot(Request::builder().uri(wrong).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{wrong} must not match");
+    }
+}
+
+#[tokio::test]
+async fn test_route_group_with_root_prefix_is_merged() {
+    use crate::nest_route_group;
+
+    let group: Router = Router::new().route("/users", get(|| async { "users" }));
+    let app = nest_route_group(Router::new(), "/", group);
+
+    let resp = app
+        .oneshot(Request::builder().uri("/users").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+}
+
+// ── Issue #1734: the custom 404 handler must answer unmatched routes ─────────
+
+#[tokio::test]
+async fn test_custom_not_found_handler_answers_unmatched_route() {
+    let app = Router::new()
+        .route("/health", get(|| async { "ok" }))
+        .nest(
+            "/api",
+            Router::new().route("/users", get(|| async { "users" })),
+        )
+        .fallback(crate::handlers::not_found);
+
+    // A top-level miss and a miss under a nested prefix both reach it.
+    for path in ["/does-not-exist", "/api/does-not-exist"] {
+        let resp = app
+            .clone()
+            .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{path}");
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"]["code"], json!("NOT_FOUND"), "{path}");
+    }
+}
+
+#[tokio::test]
+async fn test_production_router_uses_custom_not_found_handler() {
+    let resp = test_app()
+        .oneshot(
+            Request::builder()
+                .uri("/no-such-endpoint")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["error"]["code"], json!("NOT_FOUND"));
+}
+
+// ── Issue #1726: catch-all routes must not loop on trailing-slash redirects ──
+
+#[test]
+fn test_trailing_slash_redirect_target_never_ends_with_slash() {
+    use crate::trailing_slash_redirect_target;
+
+    assert_eq!(trailing_slash_redirect_target("/a/"), Some("/a".to_string()));
+    assert_eq!(trailing_slash_redirect_target("/a/b///"), Some("/a/b".to_string()));
+    assert_eq!(trailing_slash_redirect_target("//"), Some("/".to_string()));
+    // Already-canonical paths are left alone, so a redirect target is never
+    // redirected again.
+    assert_eq!(trailing_slash_redirect_target("/a"), None);
+    assert_eq!(trailing_slash_redirect_target("/"), None);
+}
+
+fn catch_all_with_trailing_slash_redirect() -> Router {
+    Router::new()
+        .route("/{*rest}", get(|| async { "catch-all" }))
+        .layer(axum::middleware::from_fn(
+            crate::trailing_slash_redirect_middleware,
+        ))
+}
+
+#[tokio::test]
+async fn test_catch_all_with_trailing_slash_redirect_terminates() {
+    let app = catch_all_with_trailing_slash_redirect();
+
+    // Follow redirects the way a client would; the chain must end quickly.
+    let mut path = "/docs/page/".to_string();
+    let mut hops = 0;
+    let final_status = loop {
+        let resp = app
+            .clone()
+            .oneshot(Request::builder().uri(&path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        if resp.status() != StatusCode::PERMANENT_REDIRECT {
+            break resp.status();
+        }
+        hops += 1;
+        assert!(hops <= 1, "redirect loop detected at {path}");
+        path = resp
+            .headers()
+            .get("location")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+    };
+
+    assert_eq!(hops, 1);
+    assert_eq!(path, "/docs/page");
+    assert_eq!(final_status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn test_trailing_slash_redirect_keeps_query_string() {
+    let resp = catch_all_with_trailing_slash_redirect()
+        .oneshot(
+            Request::builder()
+                .uri("/docs/page/?lang=en")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::PERMANENT_REDIRECT);
+    assert_eq!(resp.headers().get("location").unwrap(), "/docs/page?lang=en");
+// ── Issue #1733: hyphenated route parameter names ─────────────────────────────
+
+/// GET `uri` against `app` and return the status and the body as text.
+async fn get_text(app: Router, uri: &str) -> (StatusCode, String) {
+    let resp = app
+        .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (status, String::from_utf8(bytes.to_vec()).unwrap())
+}
+
+/// A `{user-id}` parameter is readable by its exact name from a map.
+#[tokio::test]
+async fn test_hyphenated_route_param_by_name() {
+    let app = Router::new().route(
+        "/users/{user-id}",
+        get(
+            |axum::extract::Path(params): axum::extract::Path<
+                std::collections::HashMap<String, String>,
+            >| async move { params.get("user-id").cloned().unwrap_or_default() },
+        ),
+    );
+
+    assert_eq!(
+        get_text(app, "/users/123").await,
+        (StatusCode::OK, "123".to_string())
+    );
+}
+
+/// A single hyphenated parameter is readable positionally.
+#[tokio::test]
+async fn test_hyphenated_route_param_positional() {
+    let app = Router::new().route(
+        "/users/{user-id}",
+        get(|axum::extract::Path(id): axum::extract::Path<String>| async move { id }),
+    );
+
+    assert_eq!(
+        get_text(app, "/users/123").await,
+        (StatusCode::OK, "123".to_string())
+    );
+}
+
+#[derive(serde::Deserialize)]
+struct UserOrderPath {
+    #[serde(rename = "user-id")]
+    user_id: String,
+    #[serde(rename = "order-id")]
+    order_id: String,
+}
+
+/// Several hyphenated parameters deserialize into a struct whose fields are
+/// renamed to the parameter names.
+#[tokio::test]
+async fn test_hyphenated_route_params_into_struct() {
+    let app = Router::new().route(
+        "/users/{user-id}/orders/{order-id}",
+        get(
+            |axum::extract::Path(path): axum::extract::Path<UserOrderPath>| async move {
+                format!("{}:{}", path.user_id, path.order_id)
+            },
+        ),
+    );
+
+    assert_eq!(
+        get_text(app, "/users/123/orders/abc-9").await,
+        (StatusCode::OK, "123:abc-9".to_string())
+    );
 }

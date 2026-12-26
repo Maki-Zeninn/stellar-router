@@ -15,6 +15,11 @@ The format is based on Keep a Changelog and this project adheres to Semantic Ver
 
 ### Changed
 - Documentation: added a top-level `CHANGELOG.md` following Keep a Changelog format.
+- `docs/cookbook.md`: added Section 2 — "Route Groups and Nested Dependencies" with end-to-end CLI examples for slash-delimited name groups, the dependency graph, alias shortcuts, dependency inspection, and safe nested-route removal. Existing sections renumbered 3–6. Closes #1763.
+
+### Added
+- `.github/RELEASE_NOTES_TEMPLATE.md`: Markdown template for GitHub release notes covering highlights, breaking changes, new features, bug fixes, security changes, deprecations, WASM artifact checksums, and upgrade guide. Used by maintainers when drafting releases. Closes #1761.
+- `docs/route-groups-and-nesting.md`: dedicated guide covering route groups (slash-delimited name prefixes), nested dependency chains, combined group-and-nesting patterns, middleware scoping per group member, batch pause via multicall, and naming conventions. Closes #1763.
 - **BREAKING:** `router-registry`: `register_with_check`'s parameter order changed from `(env, caller, name, version, address, health_fn)` to `(env, caller, name, address, version, health_fn)`, matching `register`'s existing `(name, address, version)` order. Previously `register_with_check` transposed `address` and `version` relative to `register`, despite being documented as behaving identically plus one trailing argument — a footgun for any caller/binding that passes arguments positionally. Update all call sites accordingly.
 - **BREAKING:** Removed deprecated route APIs that are no longer supported. Consumers still calling these entry points must migrate to the supported replacements: use `register_route` (with optional TTL via `register_route_with_ttl`) instead of the deprecated route registration entry points, and `resolve` instead of the deprecated resolution helpers. Deprecated aliases and wrappers have been deleted outright rather than kept as forwarding shims, so any remaining references will fail to compile and should be updated to the current API surface.
 

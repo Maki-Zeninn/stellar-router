@@ -26,6 +26,10 @@ pub struct SimulateRequest {
     /// Network load in basis points for surge pricing (0–10000)
     #[serde(default)]
     pub network_load_bps: u32,
+    /// Optional route metadata (name, version, expected outputs).
+    /// Note: This field is currently unused and reserved for future use.
+    /// It is accepted for forward compatibility but not yet consumed by the
+    /// simulate handler.
     #[serde(default)]
     pub route_details: Option<RouteDetails>,
     /// Optional transaction ID. When set, the simulation outcome is published
@@ -44,9 +48,24 @@ fn default_fee_bps() -> u32 {
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct RouteDetails {
+    /// The registered route name this simulation is for, matching the
+    /// `name` a route is registered under via router-core (see
+    /// `RouteEntry::name`, returned by `GET /routes` and `GET /routes/:name`).
     pub name: String,
+    /// Optional route configuration version the caller expects, intended to
+    /// let a client detect that a route's target contract has since been
+    /// redeployed/reconfigured.
+    /// Note: This field is currently unused and reserved for future use.
+    /// The simulate handler does not read or validate it against the
+    /// registered route.
     #[serde(default)]
     pub version: Option<u32>,
+    /// Optional list of output values (as strings) the caller expects the
+    /// simulated call to produce, intended as a client-provided assertion
+    /// for flagging an unexpected simulation result.
+    /// Note: This field is currently unused and reserved for future use.
+    /// The simulate handler does not compare it against the actual
+    /// simulation output.
     #[serde(default)]
     pub expected_outputs: Option<Vec<String>>,
 }
@@ -67,6 +86,7 @@ pub struct FeeEstimate {
     pub surge_multiplier: u32,
     pub high_load: bool,
     pub fee_estimated: bool,
+    pub simulated: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -167,12 +187,22 @@ pub struct TransactionStatusEvent {
     pub message: Option<String>,
 }
 
+/// Lifecycle state of a transaction being simulated/tracked, broadcast to
+/// WebSocket subscribers via [`TransactionStatusEvent`].
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
 #[serde(rename_all = "UPPERCASE")]
 pub enum TransactionStatus {
+    /// A simulation for this `tx_id` has started; no result yet.
     Pending,
+    /// Reserved for a transaction that has been submitted to the network.
+    /// Not currently emitted by the simulate flow (which only ever moves
+    /// from `Pending` to `Confirmed` or `Failed`).
     Submitted,
+    /// The RPC simulation completed and indicates the transaction would
+    /// succeed.
     Confirmed,
+    /// Either the RPC simulation call itself errored, or it completed and
+    /// indicates the transaction would fail.
     Failed,
 }
 

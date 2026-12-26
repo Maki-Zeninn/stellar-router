@@ -4,6 +4,15 @@ Off-chain API server for stellar-router providing transaction simulation and rea
 
 ## Features
 
+### Response compression middleware
+
+HTTP responses are served through `tower-http` `CompressionLayer` with
+content-negotiation based on the client's `Accept-Encoding` header. Supported
+encodings are **gzip**, **br** (Brotli), and **deflate**. The layer only
+compresses compressible content types and skips small/already-compressed
+payloads, reducing bandwidth for JSON route/simulation responses without
+changing response bodies.
+
 ### Transaction Simulation Endpoint (`/simulate`)
 
 Allows developers to preview transaction outcomes before execution.
@@ -124,54 +133,21 @@ docker run -p 8080:8080 \
 | `/simulate` | POST | Simulate transaction |
 | `/ws` | GET | WebSocket connection for status tracking |
 
-## Route Protection and Observability
+### Route parameters
 
-### Per-route body limits
+Parameter names may contain hyphens, e.g. `/users/{user-id}` (Issue #1733).
+`Path<String>` reads a single parameter by position, and
+`Path<HashMap<String, String>>` keys each value by its exact name
+(`params["user-id"]`). To read hyphenated names into a struct, rename the
+field, because a Rust field `user_id` does not match the name `user-id`:
 
-The default request body limit is 1 MiB. Override it per path with
-`--route-body-limits` / `ROUTE_BODY_LIMITS` (comma-separated `path=size`
-entries):
-
-```bash
-ROUTE_BODY_LIMITS='/upload=10mb,/simulate=2mb' cargo run -p router-api-server
+```rust
+#[derive(serde::Deserialize)]
+struct UserPath {
+    #[serde(rename = "user-id")]
+    user_id: String,
+}
 ```
-
-Sizes accept `b`, `kb`/`kib`, `mb`/`mib`, and `gb`/`gib`. Requests over the
-configured limit receive `413 Payload Too Large` with a structured JSON error
-whose code is `PAYLOAD_TOO_LARGE`.
-
-### Route circuit breakers
-
-Each route gets a circuit breaker with `closed`, `open`, and `half-open`
-states. After five consecutive 5xx responses the breaker opens for 30 seconds
-and rejects requests with `503 Service Unavailable`, `Retry-After`, and an
-error code of `CIRCUIT_OPEN`. Responses include `x-circuit-breaker-state`.
-Tune the breaker with `CIRCUIT_BREAKER_FAILURE_THRESHOLD` and
-`CIRCUIT_BREAKER_OPEN_SECS`, or disable it with `CIRCUIT_BREAKER_DISABLED=true`.
-
-### Route tracing
-
-Every request emits a `route_match` tracing span with the matched route
-pattern, HTTP method, and response status. Incoming W3C `traceparent` headers
-are propagated into the span, and `x-trace-id` is returned when present.
-Disable spans with `ROUTE_TRACING_DISABLED=true`.
-
-### Deprecated route headers
-
-Configure deprecated routes with `--deprecated-routes` / `DEPRECATED_ROUTES`
-(semicolon-separated `path=sunset` entries). Matching responses carry the
-standard headers:
-
-```
-Deprecation: true
-Sunset: Wed, 21 Oct 2026 07:28:00 GMT
-Link: <https://docs.example.com/migrate>; rel="deprecation"
-Warning: 299 - "This route is deprecated"
-```
-
-Routes can also be marked deprecated programmatically with
-`AppState::deprecate_route(path, sunset)` or by adding a `DeprecationInfo` to
-`AppState::deprecations`.
 
 ## Reconnection Handling
 

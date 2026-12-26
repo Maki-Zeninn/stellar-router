@@ -116,6 +116,57 @@ The entry point for all routing. Maintains a name → address mapping and resolv
 contract addresses by route name. Supports pause controls at both the global and
 per-route level. Emits events on every resolution.
 
+#### Route registration API (router-core)
+
+Registering a route is an admin-only operation (`caller` must be the initialized
+admin). Route names must be 1–64 characters and may contain only ASCII letters,
+numbers, `-`, and `/`.
+
+```rust
+// Initialize the router (once).
+client.initialize(&admin, &Some(max_routes));
+
+// Register a permanent route (no TTL).
+client.register_route(
+    &admin,
+    &String::from_str(&env, "dex/v1-swap"),
+    &swap_contract_address,
+    &Some(RouteMetadata {
+        description: String::from_str(&env, "Primary swap route"),
+        tags: vec![&env, String::from_str(&env, "dex")],
+        owner: admin.clone(),
+    }),
+);
+
+// Resolve a route name to its contract address.
+let target = client.resolve(&String::from_str(&env, "dex/v1-swap"));
+
+// Register a route that expires after 10_000 ledgers.
+client.register_route_with_ttl(
+    &admin,
+    &String::from_str(&env, "promo/swap"),
+    &promo_contract_address,
+    &Some(10_000),
+);
+```
+
+- `register_route(caller, name, address, metadata)` — register a permanent
+  route. Fails with `RouteAlreadyExists` (duplicate name/alias), `InvalidRouteName`,
+  `InvalidMetadata`, `InvalidAddress` (zero address), or `TooManyRoutes`.
+- `register_route_with_ttl(caller, name, address, ttl_ledgers)` — register a
+  route that expires after `ttl_ledgers` (or permanent when `None`). An expired
+  route makes `resolve` return `RouteExpired`.
+- `update_route(caller, name, new_address)` / `remove_route(caller, name)` —
+  admin-managed lifecycle; `remove_route` also clears aliases, score, and
+  dependency edges (and refuses with `RouteInUse` if dependents exist).
+- `register_routes_batch(caller, routes, fail_fast)` — batch registration with
+  per-item success/failure reporting (`fail_fast` validates all-or-nothing
+  before applying).
+
+See `docs/api-reference.md` for the full function surface and error codes, and
+`types/route-config.d.ts` for TypeScript type definitions of the route config
+objects.
+
 ### router-registry
 A versioned address book. Each entry is keyed by `(name, version)`. Versions must
 increase monotonically. Old versions can be deprecated, and `get_latest` always
@@ -323,7 +374,7 @@ export ROUTER_REGISTRY_CONTRACT_ID="<your-registry-contract-id>"
 cargo run --release
 
 # Or use Docker Compose (includes Prometheus + Grafana)
-docker-compose up -d
+docker compose up -d
 ```
 
 See [`metrics/README.md`](metrics/README.md) for full deployment instructions.
@@ -450,6 +501,33 @@ but uses test tokens with no real value, so you can deploy and iterate freely wi
 any cost. You can fund a testnet account using the
 [Stellar Friendbot](https://developers.stellar.org/docs/learn/fundamentals/networks).
 Only move to **mainnet** when your contracts are fully tested and audited.
+
+## API Server
+
+```bash
+cd api-server
+cargo run --bin router-api-server -- \
+  --rpc-url https://soroban-testnet.stellar.org \
+  --execution-contract-id <EXECUTION_CONTRACT_ID> \
+  --router-core-contract-id <ROUTER_CORE_CONTRACT_ID>
+```
+
+- `HANDLER_TIMEOUT_SECS` (default `30`): global handler timeout (returns `504`).
+- `ROUTE_TIMEOUTS`: per-route overrides for `GET /routes/:name`, e.g. `dex=5,health=1`.
+- `CASE_INSENSITIVE_ROUTES=true`: enable case-insensitive route matching.
+
+### Route debug CLI
+
+```bash
+cd api-server
+cargo run --bin route-debug -- --api-url http://127.0.0.1:8080 list
+cargo run --bin route-debug -- --api-url http://127.0.0.1:8080 show dex
+cargo run --bin route-debug -- match "//files/my%20file.txt" --pattern "/files/{name}"
+```
+
+### Migration guide
+
+See [`docs/migration-v0-to-v1.md`](docs/migration-v0-to-v1.md) for upgrading from v0.x to v1.0.
 
 ## License
 

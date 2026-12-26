@@ -7,11 +7,20 @@ use crate::{
     types::TransactionStatusEvent,
 };
 use dashmap::DashMap;
+use std::collections::HashMap;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,
 };
+use tokio::sync::{broadcast, Notify};
+use std::time::Duration;
 use tokio::sync::broadcast;
+
+use crate::{
+    rpc::SorobanRpcClient,
+    transform::TransformRegistry,
+    types::TransactionStatusEvent,
+};
 
 pub const MAX_WS_CONNECTIONS: usize = 100;
 pub const MAX_SUBSCRIPTIONS_PER_CONNECTION: usize = 100;
@@ -19,37 +28,54 @@ pub const MAX_SUBSCRIPTIONS_PER_CONNECTION: usize = 100;
 #[derive(Clone)]
 pub struct AppState {
     pub rpc: SorobanRpcClient,
-    #[allow(dead_code)]
-    pub execution_contract_id: String,
     pub router_core_contract_id: String,
     pub rate_limiter: RateLimiter,
     pub tx_status_tx: broadcast::Sender<TransactionStatusEvent>,
     pub tx_subscribers: Arc<DashMap<String, usize>>,
     pub ws_connection_count: Arc<AtomicUsize>,
+    /// Tracks in-flight HTTP requests so graceful shutdown can wait for them.
+    pub in_flight_requests: Arc<AtomicUsize>,
+    /// Notified when the last in-flight request completes.
+    pub in_flight_zero: Arc<Notify>,
+    /// Route-level before/after transformation hooks.
+    pub transforms: TransformRegistry,
     /// When true, route matching ignores case (e.g. `/Users` matches `/users`).
     /// Defaults to false to preserve case-sensitive matching.
     pub case_insensitive_routes: bool,
     pub registered_route_names: Arc<DashMap<String, ()>>,
-    /// Per-route request body limits (Issue #1746).
-    pub body_limits: RouteBodyLimits,
-    /// Per-route circuit breakers (Issue #1747).
-    pub circuit_breakers: CircuitBreakerRegistry,
-    /// Deprecated routes and their sunset metadata (Issue #1751).
-    pub deprecations: DeprecationRegistry,
-    /// Whether to create route-match tracing spans (Issue #1748).
-    pub route_tracing: bool,
+    /// Default timeout applied to request handlers.
+    pub handler_timeout: Duration,
+    /// Per-route timeout overrides keyed by route name.
+    pub route_timeouts: Arc<HashMap<String, Duration>>,
 }
 
 impl AppState {
     pub fn new(
         rpc_url: String,
-        execution_contract_id: String,
         router_core_contract_id: String,
         rate_limiter: RateLimiter,
         rpc_timeout_secs: u64,
         case_insensitive_routes: bool,
     ) -> Self {
-        Self::new_with_case_insensitive_routes(
+        Self::new_with_timeouts(
+            rpc_url,
+            router_core_contract_id,
+            rate_limiter,
+            rpc_timeout_secs,
+            case_insensitive_routes,
+            Duration::from_secs(30),
+            HashMap::new(),
+        )
+    }
+
+    pub fn new_with_case_insensitive_routes(
+        rpc_url: String,
+        router_core_contract_id: String,
+        rate_limiter: RateLimiter,
+        rpc_timeout_secs: u64,
+        case_insensitive_routes: bool,
+    ) -> Self {
+        Self::new(
             rpc_url,
             execution_contract_id,
             router_core_contract_id,
@@ -59,13 +85,15 @@ impl AppState {
         )
     }
 
-    pub fn new_with_case_insensitive_routes(
+    pub fn new_with_timeouts(
         rpc_url: String,
         execution_contract_id: String,
         router_core_contract_id: String,
         rate_limiter: RateLimiter,
         rpc_timeout_secs: u64,
         case_insensitive_routes: bool,
+        handler_timeout: Duration,
+        route_timeouts: HashMap<String, Duration>,
     ) -> Self {
         let (tx_status_tx, _) = broadcast::channel(1000);
         Self {
@@ -75,18 +103,18 @@ impl AppState {
                 rpc_timeout_secs,
             ),
 
-            execution_contract_id,
             router_core_contract_id,
             rate_limiter,
             tx_status_tx,
             tx_subscribers: Arc::new(DashMap::new()),
             ws_connection_count: Arc::new(AtomicUsize::new(0)),
+            in_flight_requests: Arc::new(AtomicUsize::new(0)),
+            in_flight_zero: Arc::new(Notify::new()),
+            transforms: TransformRegistry::new(),
             case_insensitive_routes,
             registered_route_names: Arc::new(DashMap::new()),
-            body_limits: RouteBodyLimits::default(),
-            circuit_breakers: CircuitBreakerRegistry::default(),
-            deprecations: DeprecationRegistry::default(),
-            route_tracing: true,
+            handler_timeout,
+            route_timeouts: Arc::new(route_timeouts),
         }
     }
 
