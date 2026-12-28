@@ -1,4 +1,11 @@
-use crate::rate_limit::RateLimiter;
+use crate::{
+    body_limit::{BodyLimitError, RouteBodyLimits},
+    circuit_breaker::{CircuitBreakerConfig, CircuitBreakerRegistry},
+    deprecation::{DeprecationInfo, DeprecationRegistry},
+    rate_limit::RateLimiter,
+    rpc::SorobanRpcClient,
+    types::TransactionStatusEvent,
+};
 use dashmap::DashMap;
 use std::collections::HashMap;
 use std::sync::{
@@ -127,6 +134,75 @@ impl AppState {
     /// Builder-style setter for enabling case-insensitive route matching.
     pub fn with_case_insensitive_routes(mut self, enabled: bool) -> Self {
         self.case_insensitive_routes = enabled;
+        self
+    }
+
+    /// Builder-style per-route body limit, mirroring
+    /// `router.limit_body('/upload', '10mb')` from Issue #1746.
+    pub fn limit_body(
+        mut self,
+        path: impl Into<String>,
+        size: impl AsRef<str>,
+    ) -> Result<Self, BodyLimitError> {
+        self.body_limits.set_limit(path, size)?;
+        Ok(self)
+    }
+
+    /// Alias for [`AppState::limit_body`].
+    pub fn with_body_limit(
+        self,
+        path: impl Into<String>,
+        size: impl AsRef<str>,
+    ) -> Result<Self, BodyLimitError> {
+        self.limit_body(path, size)
+    }
+
+    /// Mutating variant of [`AppState::limit_body`].
+    pub fn set_body_limit(
+        &mut self,
+        path: impl Into<String>,
+        size: impl AsRef<str>,
+    ) -> Result<(), BodyLimitError> {
+        self.body_limits.set_limit(path, size)
+    }
+
+    /// Replaces the circuit-breaker configuration.
+    pub fn with_circuit_breaker_config(mut self, config: CircuitBreakerConfig) -> Self {
+        self.circuit_breakers = CircuitBreakerRegistry::new(config);
+        self
+    }
+
+    /// Replaces the circuit-breaker registry.
+    pub fn with_circuit_breakers(mut self, registry: CircuitBreakerRegistry) -> Self {
+        self.circuit_breakers = registry;
+        self
+    }
+
+    /// Disables circuit breaking (useful for tests and local development).
+    pub fn without_circuit_breaker(mut self) -> Self {
+        self.circuit_breakers = CircuitBreakerRegistry::disabled();
+        self
+    }
+
+    /// Registers deprecation metadata for a route.
+    pub fn with_deprecation(mut self, info: DeprecationInfo) -> Self {
+        self.deprecations.register(info);
+        self
+    }
+
+    /// Builder-style route deprecation with a sunset date string.
+    pub fn deprecate_route(
+        mut self,
+        path: impl Into<String>,
+        sunset: impl Into<String>,
+    ) -> Self {
+        self.deprecations.deprecate(path, sunset);
+        self
+    }
+
+    /// Enables or disables route-match tracing spans.
+    pub fn with_route_tracing(mut self, enabled: bool) -> Self {
+        self.route_tracing = enabled;
         self
     }
 

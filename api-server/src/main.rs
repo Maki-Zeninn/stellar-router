@@ -24,6 +24,7 @@ use axum::{
     Json, Router,
 };
 use clap::Parser;
+use futures_util::FutureExt;
 use std::net::SocketAddr;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
@@ -36,6 +37,7 @@ use utoipa::OpenApi;
 use utoipa_swagger_ui::SwaggerUi;
 
 use crate::{
+    circuit_breaker::CircuitBreakerConfig,
     rate_limit::{RateLimitConfig, RateLimiter},
     state::AppState,
 };
@@ -45,7 +47,7 @@ use crate::{
     info(
         title = "Stellar Router API",
         version = "0.1.0",
-        description = "API responses include x-rate-limit-limit, x-rate-limit-remaining, and x-rate-limit-reset headers. The reset value is the number of seconds until the current per-client window resets; throttled responses also include retry-after."
+        description = "API responses include x-rate-limit-limit, x-rate-limit-remaining, and x-rate-limit-reset headers. The reset value is the number of seconds until the current per-client window resets; throttled responses also include retry-after. Deprecated routes return Deprecation, Sunset, and Link headers."
     ),
     paths(
         crate::handlers::health,
@@ -266,13 +268,16 @@ async fn main() -> Result<()> {
 }
 
 /// Builds the production router shared by `main()` and the tests (Issue
-/// #1608): every route, Swagger UI, rate limiting, the 1 MiB body limit,
-/// CORS and the request-id middleware, in the canonical layer order.
+/// #1608): every route, Swagger UI, rate limiting, per-route body limits,
+/// circuit breakers, deprecation headers, tracing, CORS and the request-id
+/// middleware, in the canonical layer order.
+///
 /// Having tests call this means drift in route registration or layer order
 /// shows up as a test failure instead of a production bug.
 pub(crate) fn build_app(state: AppState, cors_origins: &[String]) -> Router {
     let cors = build_cors_layer(cors_origins);
     let case_insensitive_routes = state.case_insensitive_routes;
+    let route_tracing_enabled = state.route_tracing;
 
     let docs = SwaggerUi::new("/docs/{tail:.*}").url("/openapi.json", ApiDoc::openapi());
 
@@ -567,10 +572,17 @@ async fn panic_recovery_middleware(req: Request<axum::body::Body>, next: Next) -
             }
         },
         Err(_) => {
-            warn!(%method, %uri, "panic recovered before handling request");
+            warn!(%method, %uri, "panic recovered while handling request");
             panic_response()
         }
     }
+}
+
+/// Alias kept for callers/tests that refer to the panic-catching middleware
+/// by its original name.
+#[allow(dead_code)]
+async fn panic_catch_middleware(req: Request<axum::body::Body>, next: Next) -> Response {
+    panic_recovery_middleware(req, next).await
 }
 
 fn panic_response() -> Response {
@@ -650,7 +662,10 @@ async fn cors_preflight_middleware(req: Request<axum::body::Body>, next: Next) -
         header::ACCESS_CONTROL_ALLOW_HEADERS,
         HeaderValue::from_static("content-type, authorization"),
     );
-    headers.insert(header::ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("86400"));
+    headers.insert(
+        header::ACCESS_CONTROL_MAX_AGE,
+        HeaderValue::from_static("86400"),
+    );
     response
 }
 
@@ -658,7 +673,10 @@ async fn cors_preflight_middleware(req: Request<axum::body::Body>, next: Next) -
 /// has subsequently elapsed — i.e. it bounds only the post-signal drain
 /// period, never the server's overall uptime. Before any shutdown signal,
 /// this future stays pending forever (it never reaches the `sleep`).
-async fn drain_deadline(shutdown_started: Arc<tokio::sync::Notify>, drain_timeout: std::time::Duration) {
+async fn drain_deadline(
+    shutdown_started: Arc<tokio::sync::Notify>,
+    drain_timeout: std::time::Duration,
+) {
     shutdown_started.notified().await;
     tokio::time::sleep(drain_timeout).await;
 }
@@ -710,7 +728,7 @@ async fn request_id_middleware(mut req: Request<axum::body::Body>, next: Next) -
                 }
             },
             Err(_) => {
-                warn!(request_id = %request_id, "panic recovered before handling request");
+                warn!(request_id = %request_id, "panic recovered while handling request");
                 panic_response()
             }
         };
