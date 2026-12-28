@@ -1,3 +1,6 @@
+use crate::error_pages::CustomErrorPages;
+use crate::ip_filter::IpFilter;
+use crate::rate_limit::RateLimiter;
 use crate::{
     body_limit::{BodyLimitError, RouteBodyLimits},
     circuit_breaker::{CircuitBreakerConfig, CircuitBreakerRegistry},
@@ -137,6 +140,15 @@ impl AppState {
         self
     }
 
+    /// Builder-style setter for the IP filter configuration.
+    pub fn with_ip_filter(mut self, ip_filter: IpFilter) -> Self {
+        self.ip_filter = ip_filter;
+        self
+    }
+
+    /// Builder-style setter for the custom error pages registry.
+    pub fn with_custom_error_pages(mut self, custom_error_pages: Arc<CustomErrorPages>) -> Self {
+        self.custom_error_pages = custom_error_pages;
     /// Builder-style per-route body limit, mirroring
     /// `router.limit_body('/upload', '10mb')` from Issue #1746.
     pub fn limit_body(

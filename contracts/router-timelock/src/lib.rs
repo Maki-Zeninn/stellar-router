@@ -16,11 +16,9 @@
 //! - `ops_cleaned`            — Expired/finalized operations cleaned (count)
 //! - `admin_transferred`      — Admin transferred (old_admin, new_admin)
 
-const MAX_PAGE_LIMIT: u32 = 100;
-
 use soroban_sdk::{
     contract, contracterror, contractimpl, contracttype, xdr::ToXdr, Address, Bytes, BytesN, Env,
-    String, Symbol, Val, Vec,
+    String, Symbol, Vec,
 };
 
 /// Complete storage-key map for the router-timelock contract.
@@ -52,21 +50,13 @@ pub struct Op {
     pub proposer: Address,
     /// Human-readable description of the operation; can be updated via `update_description`.
     pub description: String,
-    /// Address the operation applies to (the contract that `execute` invokes).
+    /// Address the operation applies to.
     pub target: Address,
-    /// Name of the function on `target` that `execute` invokes.
-    pub function: Symbol,
-    /// Arguments passed to `target.function` when `execute` runs.
-    pub args: Vec<Val>,
     /// Unix timestamp (ledger time) after which the operation becomes executable.
     pub eta: u64,
     /// Seconds after `eta` during which the operation may be executed.
     /// After `eta + grace_period_seconds` the operation is considered expired
     /// and can no longer be executed.
-    ///
-    /// Must be at least [`RouterTimelock::MIN_GRACE_PERIOD_SECONDS`] (1 hour)
-    /// and at most [`RouterTimelock::MAX_GRACE_PERIOD_SECONDS`] (30 days);
-    /// `queue` rejects values outside that range.
     pub grace_period_seconds: u64,
     /// Whether `execute` has successfully run for this operation.
     pub executed: bool,
@@ -132,16 +122,6 @@ pub enum TimelockError {
     ExpiryOverflow = 16,
     /// `ledger_timestamp + delay` overflows `u64`.
     DelayTooLong = 17,
-    /// `grace_period_seconds` is below [`RouterTimelock::MIN_GRACE_PERIOD_SECONDS`].
-    ///
-    /// A zero (or very short) grace period produces an operation that can only
-    /// be executed in a ledger whose timestamp falls inside a window narrower
-    /// than the ledger close time, so it would almost always expire without
-    /// ever being executable.
-    GracePeriodTooShort = 18,
-    /// A dependency of this operation was cancelled, or expired without being
-    /// executed, so this operation could never execute.
-    DependencyBlocked = 19,
 }
 
 // ── Contract ──────────────────────────────────────────────────────────────────
@@ -201,15 +181,6 @@ impl RouterTimelock {
     /// operation closer to its intended execution time.
     const MAX_GRACE_PERIOD_SECONDS: u64 = 30 * 24 * 60 * 60; // 30 days
 
-    /// Minimum allowed `grace_period_seconds` when queueing an operation.
-    ///
-    /// Set to 1 hour (3 600 seconds). Stellar ledgers close roughly every
-    /// 5 seconds, so a much shorter window (in particular `0`, which would
-    /// only be executable in a ledger whose timestamp equals `eta` exactly)
-    /// would make operations expire before they can realistically be
-    /// executed. Admins who want a short window should use this minimum.
-    const MIN_GRACE_PERIOD_SECONDS: u64 = 60 * 60; // 1 hour
-
     /// Minimum remaining TTL (in ledgers) before instance storage is extended.
     /// ~30 days at 5 s/ledger.
     const INSTANCE_TTL_THRESHOLD: u32 = 17280 * 30;
@@ -249,22 +220,9 @@ impl RouterTimelock {
 
     /// Queue an operation. Returns the op_id (SHA-256 of description + target + eta).
     ///
-    /// `target` / `function` / `args` describe the call that `execute` will
-    /// perform once the delay has elapsed: `execute` invokes
-    /// `target.function(args)` and only marks the operation executed if that
-    /// invocation succeeds.
-    ///
     /// `grace_period_seconds` defines the window after `eta` during which the
     /// operation may be executed. Once `eta + grace_period_seconds` has elapsed
     /// the operation is considered expired and can no longer be executed.
-    /// It must be between [`RouterTimelock::MIN_GRACE_PERIOD_SECONDS`]
-    /// (1 hour) and [`RouterTimelock::MAX_GRACE_PERIOD_SECONDS`] (30 days);
-    /// values outside that range are rejected with `GracePeriodTooShort` /
-    /// `GracePeriodTooLong`.
-    ///
-    /// Every dependency must exist, must not be cancelled, and must not have
-    /// expired without executing — otherwise the new operation could never
-    /// run, so `queue` rejects it with `DependencyBlocked`.
     ///
     /// Emits `op_queued` with `(op_id, target, eta, grace_period_seconds)`.
     pub fn queue(
@@ -272,8 +230,6 @@ impl RouterTimelock {
         proposer: Address,
         description: String,
         target: Address,
-        function: Symbol,
-        args: Vec<Val>,
         delay: u64,
         grace_period_seconds: u64,
         deps: Vec<Bytes>,
@@ -307,12 +263,6 @@ impl RouterTimelock {
         // creates operations that can never expire in practice.
         if grace_period_seconds > Self::MAX_GRACE_PERIOD_SECONDS {
             return Err(TimelockError::GracePeriodTooLong);
-        }
-        // A zero (or sub-hour) grace period produces an op whose executable
-        // window is narrower than the ledger close time, so it would almost
-        // always expire without ever being executable.
-        if grace_period_seconds < Self::MIN_GRACE_PERIOD_SECONDS {
-            return Err(TimelockError::GracePeriodTooShort);
         }
 
         let pending: Vec<Bytes> = env
@@ -730,11 +680,6 @@ impl RouterTimelock {
     /// # Returns
     /// A [`Vec<Op>`] of all pending operations.
     pub fn get_pending_operations(env: Env) -> Vec<Op> {
-        Self::get_pending_operations_paginated(env, 0, MAX_PAGE_LIMIT)
-    }
-
-    /// Get a bounded page of pending operations.
-    pub fn get_pending_operations_paginated(env: Env, start: u32, limit: u32) -> Vec<Op> {
         router_common::extend_instance_ttl(
             &env,
             Self::INSTANCE_TTL_THRESHOLD,
@@ -746,8 +691,6 @@ impl RouterTimelock {
             .get(&DataKey::PendingOps)
             .unwrap_or_else(|| Vec::new(&env));
         let now = env.ledger().timestamp();
-        let limit = limit.min(MAX_PAGE_LIMIT);
-        let mut skipped = 0u32;
         let mut result = Vec::new(&env);
         for op_id in pending.iter() {
             if let Some(op) = env
@@ -762,8 +705,6 @@ impl RouterTimelock {
                     .checked_add(op.grace_period_seconds)
                     .is_some_and(|expiry| now <= expiry);
                 if !op.executed && !op.cancelled && within_grace {
-                    if skipped < start { skipped += 1; continue; }
-                    if result.len() >= limit { break; }
                     result.push_back(op);
                 }
             }
@@ -862,13 +803,6 @@ impl RouterTimelock {
     /// always yield an empty list. Use [`Self::get_operation_status`] with an
     /// `op_id` to query a finalized operation.
     pub fn get_operations_by_status(env: Env, status: OperationStatus) -> Vec<(Bytes, Op)> {
-        Self::get_operations_by_status_paginated(env, status, 0, MAX_PAGE_LIMIT)
-    }
-
-    /// Get a bounded page of pending operations matching a status.
-    pub fn get_operations_by_status_paginated(
-        env: Env, status: OperationStatus, start: u32, limit: u32,
-    ) -> Vec<(Bytes, Op)> {
         router_common::extend_instance_ttl(
             &env,
             Self::INSTANCE_TTL_THRESHOLD,
@@ -881,8 +815,6 @@ impl RouterTimelock {
             .unwrap_or_else(|| Vec::new(&env));
 
         let now = env.ledger().timestamp();
-        let limit = limit.min(MAX_PAGE_LIMIT);
-        let mut skipped = 0u32;
         let mut result = Vec::new(&env);
 
         for op_id in pending.iter() {
@@ -931,8 +863,6 @@ impl RouterTimelock {
                 };
 
                 if matches {
-                    if skipped < start { skipped += 1; continue; }
-                    if result.len() >= limit { break; }
                     result.push_back((op_id.clone(), op));
                 }
             }
@@ -1129,28 +1059,6 @@ impl RouterTimelock {
             }
         }
         Ok(())
-    }
-
-    /// Reject a dependency that can never be executed: it was cancelled, or
-    /// it expired without executing. Executed and still-pending dependencies
-    /// are accepted. Used by `queue` so it cannot create an operation that is
-    /// `Blocked` from the moment it is queued.
-    fn require_dependency_not_blocked(env: &Env, dep_id: &Bytes) -> Result<(), TimelockError> {
-        let now = env.ledger().timestamp();
-        match env
-            .storage()
-            .instance()
-            .get::<DataKey, Op>(&DataKey::Op(dep_id.clone()))
-        {
-            Some(dep_op) => {
-                if dep_op.cancelled || (!dep_op.executed && Self::is_expired(&dep_op, now)) {
-                    return Err(TimelockError::DependencyBlocked);
-                }
-                Ok(())
-            }
-            // A dependency that doesn't exist can never execute either.
-            None => Err(TimelockError::DependencyBlocked),
-        }
     }
 
     /// Returns `true` if any dependency of `op_id`, direct or transitive, can
@@ -1373,8 +1281,6 @@ mod tests {
                 proposer: admin.clone(),
                 description: desc.clone(),
                 target: target.clone(),
-                function: Symbol::new(&env, "noop"),
-                args: Vec::new(&env),
                 eta,
                 grace_period_seconds: GRACE,
                 executed: true,
@@ -3323,46 +3229,17 @@ mod tests {
         );
     }
 
-    /// queue() must reject a grace_period_seconds of zero: such an op would
-    /// only be executable in a ledger whose timestamp equals eta exactly.
+    /// queue() must accept a grace_period_seconds of zero (no expiry window —
+    /// operation expires immediately after eta).
     #[test]
-    fn test_queue_rejects_zero_grace_period() {
+    fn test_queue_accepts_zero_grace_period() {
         let (env, admin, client) = setup();
         let target = Address::generate(&env);
         let desc = String::from_str(&env, "zero grace");
         let deps: Vec<Bytes> = Vec::new(&env);
 
         let result = client.try_queue(&admin, &desc, &target, &3600, &0, &deps);
-        assert_eq!(result, Err(Ok(TimelockError::GracePeriodTooShort)));
-    }
-
-    /// queue() must reject a grace_period_seconds below MIN_GRACE_PERIOD_SECONDS.
-    #[test]
-    fn test_queue_rejects_grace_period_below_min() {
-        let (env, admin, client) = setup();
-        let target = Address::generate(&env);
-        let desc = String::from_str(&env, "short grace");
-        let deps: Vec<Bytes> = Vec::new(&env);
-
-        let below_min: u64 = 60 * 60 - 1;
-        let result = client.try_queue(&admin, &desc, &target, &3600, &below_min, &deps);
-        assert_eq!(result, Err(Ok(TimelockError::GracePeriodTooShort)));
-    }
-
-    /// queue() must accept a grace_period_seconds exactly at MIN_GRACE_PERIOD_SECONDS.
-    #[test]
-    fn test_queue_accepts_grace_period_at_exact_min() {
-        let (env, admin, client) = setup();
-        let target = Address::generate(&env);
-        let desc = String::from_str(&env, "min grace");
-        let deps: Vec<Bytes> = Vec::new(&env);
-
-        let min_grace: u64 = 60 * 60;
-        let result = client.try_queue(&admin, &desc, &target, &3600, &min_grace, &deps);
-        assert!(
-            result.is_ok(),
-            "grace_period_seconds == MIN_GRACE_PERIOD_SECONDS must be accepted"
-        );
+        assert!(result.is_ok(), "grace_period_seconds == 0 must be accepted");
     }
 
     /// execute() must return Expired when now > eta + grace_period_seconds,
@@ -3418,8 +3295,6 @@ mod tests {
                 proposer: admin.clone(),
                 description: desc.clone(),
                 target: target.clone(),
-                function: Symbol::new(&env, "noop"),
-                args: Vec::new(&env),
                 eta: u64::MAX,
                 grace_period_seconds: 1,
                 executed: false,

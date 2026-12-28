@@ -63,7 +63,7 @@ pub async fn ws_handler(State(state): State<AppState>, ws: WebSocketUpgrade) -> 
         return ws
             .on_upgrade(|mut socket| async move {
                 let msg = json!({"error": "connection limit reached"}).to_string();
-                let _ = socket.send(Message::Text(msg)).await;
+                let _ = socket.send(Message::Text(msg.into())).await;
                 let _ = socket.close().await;
             })
             .into_response();
@@ -100,7 +100,7 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                                         "msg_type": "error",
                                         "data": {"message": message},
                                     });
-                                    if let Err(e) = sender.send(Message::Text(response.to_string())).await {
+                                    if let Err(e) = sender.send(Message::Text(response.to_string().into())).await {
                                         error!("Failed to send tx_id validation error: {}", e);
                                         break;
                                     }
@@ -114,7 +114,7 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                                             "msg_type": "error",
                                             "data": {"message": "subscription limit reached"},
                                         });
-                                        if let Err(e) = sender.send(Message::Text(response.to_string())).await {
+                                        if let Err(e) = sender.send(Message::Text(response.to_string().into())).await {
                                             error!("Failed to send error: {}", e);
                                             break;
                                         }
@@ -131,7 +131,7 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                                             },
                                         });
 
-                                        if let Err(e) = sender.send(Message::Text(response.to_string())).await {
+                                        if let Err(e) = sender.send(Message::Text(response.to_string().into())).await {
                                             error!("Failed to send subscription confirmation: {}", e);
                                             break;
                                         }
@@ -174,7 +174,7 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                             },
                         });
 
-                        if let Err(e) = sender.send(Message::Text(response.to_string())).await {
+                        if let Err(e) = sender.send(Message::Text(response.to_string().into())).await {
                             error!("Failed to send status update: {}", e);
                             break;
                         }
@@ -187,7 +187,7 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                     info!("WebSocket client timed out due to inactivity");
                     break;
                 }
-                if let Err(e) = sender.send(Message::Ping(vec![])).await {
+                if let Err(e) = sender.send(Message::Ping(Default::default())).await {
                     error!("Failed to send ping: {}", e);
                     break;
                 }

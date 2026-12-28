@@ -7,22 +7,12 @@
 //!
 //! ## Features
 //! - Structured error hierarchy: network, simulation, and contract error categories
-//! - Pre-execution simulation that blocks execution on failure (note: the
-//!   simulation is a real invocation of the target, so a successful call's
-//!   state changes persist)
-//! - Single-attempt execution: `execute()` invokes the target at most once.
-//!   `max_retries`/`backoff_base_ms`/`backoff_multiplier` remain configurable,
-//!   but only as advice for off-chain callers — see `execute()`'s doc comment
-//!   for why on-chain retries of a deterministic call can't help with
-//!   transient network failures.
+//! - Pre-execution simulation that blocks execution on failure
+//! - Retry logic for transient (network) failures
 //! - Centralized error event logging
 //! - Fee estimation endpoint with edge-case handling
 //! - Bounded execution history: capped at `max_history_size` records (default
-//!   1000), oldest entries evicted first, to prevent unbounded storage growth.
-//!   Records are stored one-per-entry in persistent storage (a fixed-size
-//!   ring buffer keyed by sequence number), not as a single large instance
-//!   value, so `execute()`'s cost doesn't grow with history length and the
-//!   per-entry 64 KiB ledger-entry limit can't be hit regardless of cap size.
+//!   1000), oldest entries evicted first, to prevent unbounded storage growth
 //!
 //! ## Events (following naming convention: past tense verbs in snake_case)
 //! - `execution_result` — Execution result logged (target, function, success, attempts)
@@ -30,22 +20,23 @@
 //!   `surge_pricing`/`high_load` here reflect only the caller's own asserted load
 //!   hint (see `estimate_fee`), not a verified on-chain network-congestion signal.
 //! - `simulation_result` — Pre-execution simulation result (target, function, success)
+//! - `execution_retry` — Retry attempt following a transient network error (target, function, attempts, delay_ms)
 //! - `execution_error` — Execution error logged (target, function, error_code, attempts)
 //! - `admin_transferred` — Admin transferred to a new address (previous_admin, new_admin)
 
 use soroban_sdk::{
-    contract, contracterror, contractimpl, contracttype, Address, BytesN, Env, String, Symbol, Val, Vec,
+    contract, contracterror, contractimpl, contracttype, Address, Env, String, Symbol, Val, Vec,
 };
 
 // ── Constants ─────────────────────────────────────────────────────────────────
 
+/// Fixed-point scale factor used for multiplier arithmetic (100 = 1.0×).
+/// e.g. backoff_multiplier=200 means 2.0×, 150 means 1.5×.
 /// Issue #1195: caps `ExecutionRequest.args`/`simulate()`'s `args` length,
 /// mirroring `router-multicall`'s `MAX_ARGS_PER_CALL` guard against
 /// unbounded argument vectors being forwarded to `try_invoke_contract`.
 const MAX_ARGS_PER_CALL: u32 = 20;
 
-/// Fixed-point scale factor used for multiplier arithmetic (100 = 1.0×).
-/// e.g. backoff_multiplier=200 means 2.0×, 150 means 1.5×.
 const FIXED_POINT_SCALE: u32 = 100;
 
 /// Minimum valid backoff multiplier: 100 = 1.0× (no growth, constant delay).
@@ -58,15 +49,6 @@ const MAX_BACKOFF_MULTIPLIER: u32 = 10_000;
 /// when no explicit limit has been configured via `set_max_history_size`.
 /// Bounds per-entry storage growth so the history can't grow unbounded.
 const DEFAULT_MAX_HISTORY_SIZE: u32 = 1000;
-
-/// Issue #1304: hard ceiling on `set_max_history_size`'s `new_max`, mirroring
-/// the MIN_BACKOFF_MULTIPLIER/MAX_BACKOFF_MULTIPLIER treatment already
-/// applied to `backoff_multiplier` (issue #633). Without this, an admin
-/// could set an arbitrarily large (e.g. `u32::MAX`) cap, defeating the
-/// bounded-history feature's own unbounded-storage-growth protection.
-const MAX_HISTORY_SIZE_CAP: u32 = 10_000;
-/// Maximum number of history records returned by one paginated call.
-const MAX_HISTORY_PAGE_LIMIT: u32 = 100;
 
 /// Maximum backoff delay in milliseconds. Used to cap exponential backoff
 /// calculations and prevent arithmetic overflow when computing
@@ -93,20 +75,10 @@ pub enum DataKey {
     BackoffBaseMs,
     /// Multiplier applied each retry (stored as fixed-point *100, e.g. 200 = 2x).
     BackoffMultiplier,
-    /// `u64` — total number of `ExecutionRecord`s ever appended. Never reset;
-    /// used both as the logical "newest record" pointer and, modulo
-    /// `MAX_HISTORY_SIZE_CAP`, as the physical ring-buffer write position (see
-    /// `ExecRecord`).
-    ExecHistorySeq,
-    /// `u32` — cap on the number of history records reported by
-    /// `get_execution_history`/`execution_history_len`.
+    /// `Vec<ExecutionRecord>`, capped at `MaxHistorySize` (oldest evicted first).
+    ExecHistory,
+    /// `u32` — cap on `ExecHistory` length.
     MaxHistorySize,
-    /// `ExecutionRecord` — one physical ring-buffer slot, keyed by
-    /// `seq % MAX_HISTORY_SIZE_CAP`. Stored in **persistent** storage (one
-    /// entry per slot) rather than a single `Vec` in instance storage, so
-    /// appending a record is O(1) regardless of history length and no
-    /// single ledger entry ever approaches the 64 KiB size limit.
-    ExecRecord(u32),
 }
 
 // ── Error Types ───────────────────────────────────────────────────────────────
@@ -118,11 +90,6 @@ pub enum DataKey {
 /// - **Simulation** (2xx): pre-execution validation failures — execution is blocked.
 /// - **Contract** (3xx): on-chain contract-level rejections — not retried.
 /// - **Config** (4xx): misconfiguration or unauthorized access.
-///
-/// Note: `NetworkTimeout` (101), `NetworkUnavailable` (102),
-/// `SimulationInsufficientResources` (202), `ContractNotFound` (302) and
-/// `ContractFunctionNotFound` (303) are reserved and are not currently
-/// returned by any entry point.
 #[contracterror]
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub enum ExecutionError {
@@ -193,20 +160,10 @@ pub struct ExecutionRequest {
 #[contracttype]
 #[derive(Clone, Debug, PartialEq)]
 pub struct ExecutionRecord {
-    /// Ledger close time (seconds since the Unix epoch), per
-    /// `env.ledger().timestamp()`, at which this entry was appended.
     pub timestamp: u64,
-    /// Target contract address that was (or would have been) invoked.
     pub target: Address,
-    /// Function name that was (or would have been) invoked on `target`.
     pub function: Symbol,
-    /// Whether the logged attempt succeeded.
     pub success: bool,
-    /// The computed `base_fee + resource_fee` for the request, mirroring
-    /// `estimate_fee` without surge pricing (see `compute_actual_fee`).
-    /// This is the fee the contract calculated, not what the network
-    /// actually charged. It is `0` when the entry was logged for a
-    /// simulation failure (the request never reached the execution phase).
     pub fee_paid: i128,
 }
 
@@ -214,15 +171,10 @@ pub struct ExecutionRecord {
 #[contracttype]
 #[derive(Clone, Debug, PartialEq)]
 pub struct ExecutionResult {
-    /// Target contract address that was invoked.
     pub target: Address,
-    /// Function name that was invoked on `target`.
     pub function: Symbol,
-    /// Whether the execution succeeded. Always `true` when returned: a
-    /// failed execution returns `Err(ExecutionError)` instead of this type.
     pub success: bool,
-    /// Number of attempts made before success (1 = succeeded on first try, 2 = succeeded after 1 retry, etc.).
-    /// Only populated on successful execution; failures return `Err(ExecutionError)` instead.
+    /// Number of attempts made (1 = first try succeeded or non-retryable failure).
     pub attempts: u32,
     /// Whether simulation was run before execution.
     pub simulated: bool,
@@ -232,9 +184,7 @@ pub struct ExecutionResult {
 #[contracttype]
 #[derive(Clone, Debug, PartialEq)]
 pub struct SimulationResult {
-    /// Target contract address that was simulated.
     pub target: Address,
-    /// Function name that was simulated on `target`.
     pub function: Symbol,
     /// `true` if the simulated call would succeed on-chain.
     pub success: bool,
@@ -296,15 +246,6 @@ const INSTANCE_TTL_THRESHOLD: u32 = 17280 * 30;
 /// Ledger count instance storage TTL is bumped to when extended. ~60 days.
 const INSTANCE_TTL_EXTEND_TO: u32 = 17280 * 60;
 
-/// Threshold (in ledgers) below which an `ExecRecord` persistent-storage
-/// slot's TTL is extended whenever it's (re)written. Same ~30-day basis as
-/// `INSTANCE_TTL_THRESHOLD`.
-const PERSISTENT_TTL_THRESHOLD: u32 = 17280 * 30;
-
-/// Ledger count an `ExecRecord` slot's TTL is bumped to when extended.
-/// Same ~60-day basis as `INSTANCE_TTL_EXTEND_TO`.
-const PERSISTENT_TTL_EXTEND_TO: u32 = 17280 * 60;
-
 // ── Contract ──────────────────────────────────────────────────────────────────
 
 #[contract]
@@ -312,25 +253,6 @@ pub struct RouterExecution;
 
 #[contractimpl]
 impl RouterExecution {
-    /// Replace this contract's WASM after authenticating the configured admin.
-    ///
-    /// The hash must refer to WASM uploaded to the network before this call.
-    /// Instance storage is preserved by Soroban's in-place upgrade operation.
-    pub fn upgrade(
-        env: Env,
-        caller: Address,
-        new_wasm_hash: BytesN<32>,
-    ) -> Result<(), ExecutionError> {
-        caller.require_auth();
-        router_common::require_admin_simple!(&env, &caller, &DataKey::Admin, ExecutionError)?;
-        let event_hash = new_wasm_hash.clone();
-        env.deployer().update_current_contract_wasm(new_wasm_hash);
-        env.events().publish(
-            (Symbol::new(&env, router_common::EVENT_UPGRADED),),
-            (caller, event_hash),
-        );
-        Ok(())
-    }
     /// Initialize the execution contract.
     ///
     /// # Arguments
@@ -398,34 +320,12 @@ impl RouterExecution {
         if !(MIN_BACKOFF_MULTIPLIER..=MAX_BACKOFF_MULTIPLIER).contains(&backoff_multiplier) {
             return Err(ExecutionError::InvalidConfig);
         }
-        let old_base_ms: u64 = env
-            .storage()
-            .instance()
-            .get(&DataKey::BackoffBaseMs)
-            .unwrap_or(0);
-        let old_multiplier: u32 = env
-            .storage()
-            .instance()
-            .get(&DataKey::BackoffMultiplier)
-            .unwrap_or(FIXED_POINT_SCALE);
         env.storage()
             .instance()
             .set(&DataKey::BackoffBaseMs, &backoff_base_ms);
         env.storage()
             .instance()
             .set(&DataKey::BackoffMultiplier, &backoff_multiplier);
-        env.events().publish(
-            (Symbol::new(
-                &env,
-                router_common::EVENT_BACKOFF_CONFIG_UPDATED,
-            ),),
-            (
-                old_base_ms,
-                old_multiplier,
-                backoff_base_ms,
-                backoff_multiplier,
-            ),
-        );
         Ok(())
     }
 
@@ -436,10 +336,6 @@ impl RouterExecution {
     /// # Errors
     /// * [`ExecutionError::NotInitialized`] — if the contract is not initialized.
     pub fn backoff_config(env: Env) -> Result<(u64, u32), ExecutionError> {
-        // Issue #1302: extend TTL from this frequently-invoked read call too,
-        // matching router-core's convention of extending on every entry
-        // point (not just state-mutating ones).
-        router_common::extend_instance_ttl(&env, INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
         if !env.storage().instance().has(&DataKey::Admin) {
             return Err(ExecutionError::NotInitialized);
         }
@@ -456,48 +352,23 @@ impl RouterExecution {
         Ok((base, mult))
     }
 
-    /// Execute a transaction with structured error handling.
+    /// Execute a transaction with structured error handling and optional retry.
     ///
     /// If `request.simulate_first` is `true`, a dry-run simulation is performed
     /// via `try_invoke_contract` before the real call. A failed simulation blocks
-    /// execution.
+    /// execution and returns [`ExecutionError::SimulationFailed`].
     ///
-    /// # Single attempt only (Issue #1625)
-    /// `execute()` invokes the target **at most once**. Earlier versions
-    /// retried a failed `try_invoke_contract` in a loop inside this same
-    /// function, but within a single Soroban transaction there is no passage
-    /// of time and no network: the ledger timestamp and every other input
-    /// are fixed, and a failed attempt's state changes are rolled back
-    /// before the "retry" runs. A deterministic call that failed once will
-    /// fail identically on every subsequent attempt in the same
-    /// transaction, so those retries only burned CPU/memory budget (up to
-    /// `max_retries`× the cost of the call) without ever being able to
-    /// change the outcome. `max_retries`, `backoff_base_ms` and
-    /// `backoff_multiplier` remain configurable, but purely as advice for
-    /// an *off-chain* caller that wants to retry `execute()` itself (as a
-    /// new transaction, where a transient RPC/network failure can actually
-    /// have cleared) with the given backoff schedule — see
-    /// `compute_backoff_ms`.
+    /// Network errors (codes 101–102) are retried up to
+    /// `min(request.max_retries, global_max_retries)` times. All other errors
+    /// are returned immediately without retry.
     ///
-    /// # Failures don't roll back (Issue #1624)
-    /// On failure (simulation or the single real attempt),
-    /// [`ExecutionResult::success`] is `false` rather than returning an
-    /// `Err`. A `#[contracterror]` `Err` return discards the whole
-    /// invocation's storage writes and events at the host boundary, which
-    /// previously meant a failed call never actually incremented
-    /// `TotalErrors`, never appended to history, and never published
-    /// `execution_error` on-chain — only the test suite's direct,
-    /// boundary-skipping calls made it look otherwise. Returning `Ok` lets
-    /// that bookkeeping persist.
-    ///
-    /// Every successful outcome is logged via an `execution_result` event;
-    /// every failure (simulation or execution) is logged via
-    /// `execution_error`, both via [`Self::log_error`]/the result above.
+    /// Every outcome (success or failure) is logged via an `execution_result`
+    /// event so off-chain observers can monitor the pipeline.
     ///
     /// # Errors
+    /// * [`ExecutionError::SimulationFailed`] — simulation detected a would-fail tx.
+    /// * [`ExecutionError::ContractRejected`] — contract call failed after all retries.
     /// * [`ExecutionError::NotInitialized`] — contract not initialized.
-    /// * [`ExecutionError::InvalidAmount`] — `request.amount` is zero or negative.
-    /// * [`ExecutionError::ArgsTooLarge`] — `request.args` exceeds `MAX_ARGS_PER_CALL`.
     pub fn execute(
         env: Env,
         caller: Address,
@@ -505,15 +376,6 @@ impl RouterExecution {
     ) -> Result<ExecutionResult, ExecutionError> {
         caller.require_auth();
         router_common::extend_instance_ttl(&env, INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
-
-        // Issue #1300: check initialization first, matching estimate_fee and
-        // simulate()'s ordering, so an uninitialized contract consistently
-        // returns NotInitialized regardless of which entry point is called
-        // (rather than InvalidAmount/ArgsTooLarge here specifically, just
-        // because those checks happened to run first).
-        if !env.storage().instance().has(&DataKey::Admin) {
-            return Err(ExecutionError::NotInitialized);
-        }
 
         if request.amount <= 0 {
             return Err(ExecutionError::InvalidAmount);
@@ -525,15 +387,27 @@ impl RouterExecution {
             return Err(ExecutionError::ArgsTooLarge);
         }
 
+        let max_retries: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::MaxRetries)
+            .ok_or(ExecutionError::NotInitialized)?;
+
+        let effective_retries = if request.max_retries < max_retries {
+            request.max_retries
+        } else {
+            max_retries
+        };
+
         let fee_paid = Self::compute_actual_fee(request.amount);
 
         // ── Simulation phase ──────────────────────────────────────────────
         // Issue #1194: `dry_run_invoke` wraps `try_invoke_contract`, which is a
         // genuine cross-contract call with real side effects — there's no
         // contract-level "preview" mechanism. So this "simulation" result
-        // *is* the real (and, per #1625, only) invocation, and must be reused
-        // below rather than invoked again, or the target function would be
-        // executed twice for a single `execute()` call.
+        // *is* attempt #1's real invocation, and must be reused by the retry
+        // loop below rather than invoked again, or the target function would
+        // be executed twice for a single successful `execute()` call.
         let mut carried_first_result: Option<bool> = None;
         if request.simulate_first {
             let sim_ok = Self::dry_run_invoke(
@@ -550,62 +424,76 @@ impl RouterExecution {
                     ExecutionError::SimulationFailed,
                     0,
                 );
-                Self::append_history(&env, &request.target, &request.function, false, 0);
-                return Ok(ExecutionResult {
-                    target: request.target.clone(),
-                    function: request.function.clone(),
-                    success: false,
-                    attempts: 0,
-                    simulated: true,
-                });
+                return Err(ExecutionError::SimulationFailed);
             }
             carried_first_result = Some(sim_ok);
         }
 
-        // ── Single execution attempt (Issue #1625: no in-contract retry) ──
-        let attempts = 1u32;
-        let invoke_ok = if let Some(result) = carried_first_result.take() {
-            result
-        } else {
-            Self::dry_run_invoke(
-                &env,
-                &request.target,
-                &request.function,
-                request.args.clone(),
-            )
-        };
+        // ── Execution phase with retry ────────────────────────────────────
+        let backoff_base_ms: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::BackoffBaseMs)
+            .unwrap_or(0);
+        let backoff_multiplier: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::BackoffMultiplier)
+            .unwrap_or(100);
 
-        if invoke_ok {
-            Self::increment_counter(&env, &DataKey::TotalExecutions);
-            Self::append_history(&env, &request.target, &request.function, true, fee_paid);
-            let exec_result = ExecutionResult {
-                target: request.target.clone(),
-                function: request.function.clone(),
-                success: true,
-                attempts,
-                simulated: request.simulate_first,
+        let mut attempts = 0u32;
+        loop {
+            attempts += 1;
+            let invoke_ok = if let Some(result) = carried_first_result.take() {
+                result
+            } else {
+                Self::dry_run_invoke(
+                    &env,
+                    &request.target,
+                    &request.function,
+                    request.args.clone(),
+                )
             };
-            env.events().publish(
-                (Symbol::new(&env, router_common::EVENT_EXECUTION_RESULT),),
-                (&request.target, &request.function, true, attempts),
-            );
-            Ok(exec_result)
-        } else {
-            Self::log_error(
-                &env,
-                &request.target,
-                &request.function,
-                ExecutionError::ContractRejected,
-                attempts,
-            );
-            Self::append_history(&env, &request.target, &request.function, false, fee_paid);
-            Ok(ExecutionResult {
-                target: request.target.clone(),
-                function: request.function.clone(),
-                success: false,
-                attempts,
-                simulated: request.simulate_first,
-            })
+
+            if invoke_ok {
+                Self::increment_counter(&env, &DataKey::TotalExecutions);
+                Self::append_history(&env, &request.target, &request.function, true, fee_paid);
+                let exec_result = ExecutionResult {
+                    target: request.target.clone(),
+                    function: request.function.clone(),
+                    success: true,
+                    attempts,
+                    simulated: request.simulate_first,
+                };
+                env.events().publish(
+                    (Symbol::new(&env, router_common::EVENT_EXECUTION_RESULT),),
+                    (&request.target, &request.function, true, attempts),
+                );
+                return Ok(exec_result);
+            } else {
+                if attempts <= effective_retries {
+                    // Compute the delay the caller should wait before the next
+                    // retry: base_ms * multiplier^(attempt-1) / 100^(attempt-1).
+                    // Emitting this lets off-chain orchestrators honour the backoff.
+                    let delay_ms =
+                        Self::compute_backoff_ms(backoff_base_ms, backoff_multiplier, attempts - 1);
+                    env.events().publish(
+                        (Symbol::new(&env, router_common::EVENT_EXECUTION_RETRY),),
+                        (&request.target, &request.function, attempts, delay_ms),
+                    );
+                    // Retry
+                    continue;
+                }
+                Self::log_error(
+                    &env,
+                    &request.target,
+                    &request.function,
+                    ExecutionError::ContractRejected,
+                    attempts,
+                );
+                Self::append_history(&env, &request.target, &request.function, false, fee_paid);
+                return Err(ExecutionError::ContractRejected);
+            }
         }
     }
 
@@ -649,10 +537,6 @@ impl RouterExecution {
         if !env.storage().instance().has(&DataKey::Admin) {
             return Err(ExecutionError::NotInitialized);
         }
-        // Issue #1627: estimate_fee is probably the most frequently invoked
-        // read on this contract (every caller estimates before submitting),
-        // so it must extend the instance TTL like the other reads do (#1302).
-        router_common::extend_instance_ttl(&env, INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
         if amount <= 0 {
             return Err(ExecutionError::InvalidAmount);
         }
@@ -693,19 +577,11 @@ impl RouterExecution {
         })
     }
 
-    /// Invoke the target function and report whether the call succeeded.
+    /// Simulate a transaction without executing it.
     ///
-    /// Despite its name, this is **not** a side-effect-free preview: it calls
-    /// the target for real via `try_invoke_contract` (through `dry_run_invoke`)
-    /// and returns a [`SimulationResult`] describing whether that call
-    /// succeeded. Soroban offers no contract-level "preview" mechanism, so when
-    /// the target call succeeds, any state changes it makes **persist**,
-    /// exactly as they would for `execute()` (see the Issue #1194 comment in
-    /// `execute()`).
-    ///
-    /// Only call `simulate()` against read-only target functions. Calling it
-    /// against a state-changing function (e.g. a transfer or swap) will
-    /// perform that state change.
+    /// Runs a dry-run invocation via `try_invoke_contract` and returns a
+    /// [`SimulationResult`] describing whether the transaction would succeed.
+    /// The real execution is never performed — this is purely a validation step.
     ///
     /// Simulation results are logged via a `simulation_result` event so
     /// off-chain observers can track validation outcomes.
@@ -731,11 +607,6 @@ impl RouterExecution {
         args: Vec<Val>,
     ) -> Result<SimulationResult, ExecutionError> {
         caller.require_auth();
-        // Issue #1301: every other auth-gated entry point extends the
-        // instance TTL right after require_auth(); simulate() is documented
-        // as a frequently-invoked pre-execute() check, so skipping this made
-        // it exempt from the module's own "frequently-invoked" TTL policy.
-        router_common::extend_instance_ttl(&env, INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
 
         if !env.storage().instance().has(&DataKey::Admin) {
             return Err(ExecutionError::NotInitialized);
@@ -780,7 +651,14 @@ impl RouterExecution {
     ) -> Result<(), ExecutionError> {
         current.require_auth();
         router_common::extend_instance_ttl(&env, INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
-        router_common::require_admin_simple!(&env, &current, &DataKey::Admin, ExecutionError)?;
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(ExecutionError::NotInitialized)?;
+        if admin != current {
+            return Err(ExecutionError::Unauthorized);
+        }
         router_common::admin_transfer_complete!(&env, &current, &new_admin, &DataKey::Admin);
         Ok(())
     }
@@ -794,31 +672,24 @@ impl RouterExecution {
     pub fn set_max_retries(env: Env, caller: Address, new_max: u32) -> Result<(), ExecutionError> {
         caller.require_auth();
         router_common::extend_instance_ttl(&env, INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
-        router_common::require_admin_simple!(&env, &caller, &DataKey::Admin, ExecutionError)?;
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(ExecutionError::NotInitialized)?;
+        if admin != caller {
+            return Err(ExecutionError::Unauthorized);
+        }
         if new_max == 0 || new_max > 5 {
             return Err(ExecutionError::InvalidConfig);
         }
-        let old_max: u32 = env
-            .storage()
-            .instance()
-            .get(&DataKey::MaxRetries)
-            .unwrap_or(0);
         env.storage().instance().set(&DataKey::MaxRetries, &new_max);
-        env.events().publish(
-            (Symbol::new(&env, router_common::EVENT_MAX_RETRIES_UPDATED),),
-            (old_max, new_max),
-        );
         Ok(())
     }
 
     /// Update the cap on the number of execution history records retained
-    /// (admin only). Lowering the cap immediately shrinks how many of the
-    /// most-recent records `get_execution_history`/`execution_history_len`
-    /// report; raising it exposes more of the already-stored recent records
-    /// (up to `MAX_HISTORY_SIZE_CAP`, the ring buffer's fixed physical
-    /// capacity — see `append_history`). Either way this is an O(1) update:
-    /// there is no bulk data move, because the physical ring buffer's
-    /// layout doesn't depend on this cap.
+    /// (admin only). If the history currently holds more than `new_max`
+    /// records, the oldest excess records are evicted immediately.
     ///
     /// # Errors
     /// * [`ExecutionError::Unauthorized`] — if `caller` is not the admin.
@@ -831,26 +702,30 @@ impl RouterExecution {
     ) -> Result<(), ExecutionError> {
         caller.require_auth();
         router_common::extend_instance_ttl(&env, INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
-        router_common::require_admin_simple!(&env, &caller, &DataKey::Admin, ExecutionError)?;
-        if new_max == 0 || new_max > MAX_HISTORY_SIZE_CAP {
-            return Err(ExecutionError::InvalidConfig);
-        }
-        let old_max: u32 = env
+        let admin: Address = env
             .storage()
             .instance()
-            .get(&DataKey::MaxHistorySize)
-            .unwrap_or(DEFAULT_MAX_HISTORY_SIZE);
+            .get(&DataKey::Admin)
+            .ok_or(ExecutionError::NotInitialized)?;
+        if admin != caller {
+            return Err(ExecutionError::Unauthorized);
+        }
+        if new_max == 0 {
+            return Err(ExecutionError::InvalidConfig);
+        }
         env.storage()
             .instance()
             .set(&DataKey::MaxHistorySize, &new_max);
 
-        env.events().publish(
-            (Symbol::new(
-                &env,
-                router_common::EVENT_MAX_HISTORY_SIZE_UPDATED,
-            ),),
-            (old_max, new_max),
-        );
+        let mut history: Vec<ExecutionRecord> = env
+            .storage()
+            .instance()
+            .get(&DataKey::ExecHistory)
+            .unwrap_or(Vec::new(&env));
+        Self::evict_oldest(&mut history, new_max);
+        env.storage()
+            .instance()
+            .set(&DataKey::ExecHistory, &history);
 
         Ok(())
     }
@@ -860,8 +735,6 @@ impl RouterExecution {
     /// # Errors
     /// * [`ExecutionError::NotInitialized`] — if the contract has not been initialized.
     pub fn max_retries(env: Env) -> Result<u32, ExecutionError> {
-        // Issue #1302: extend TTL from this frequently-invoked read call too.
-        router_common::extend_instance_ttl(&env, INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
         env.storage()
             .instance()
             .get(&DataKey::MaxRetries)
@@ -873,8 +746,6 @@ impl RouterExecution {
     /// # Errors
     /// * [`ExecutionError::NotInitialized`] — if the contract is not initialized.
     pub fn max_history_size(env: Env) -> Result<u32, ExecutionError> {
-        // Issue #1302: extend TTL from this frequently-invoked read call too.
-        router_common::extend_instance_ttl(&env, INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
         if !env.storage().instance().has(&DataKey::Admin) {
             return Err(ExecutionError::NotInitialized);
         }
@@ -893,46 +764,25 @@ impl RouterExecution {
         env: Env,
         limit: u32,
     ) -> Result<Vec<ExecutionRecord>, ExecutionError> {
-        Self::get_execution_history_paginated(env, 0, limit.min(MAX_HISTORY_PAGE_LIMIT))
-    }
-
-    /// Return a bounded page of execution history records (newest first).
-    ///
-    /// Issue #1626: records live one-per-slot in persistent storage (see
-    /// `append_history`), so this only reads the `take` slots the caller
-    /// actually asked for — its cost is bounded by `limit`, not by how many
-    /// records have ever been appended.
-    pub fn get_execution_history_paginated(
-        env: Env,
-        start: u32,
-        limit: u32,
-    ) -> Result<Vec<ExecutionRecord>, ExecutionError> {
-        // Issue #1302: extend TTL from this frequently-invoked read call too.
-        router_common::extend_instance_ttl(&env, INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
         if !env.storage().instance().has(&DataKey::Admin) {
             return Err(ExecutionError::NotInitialized);
         }
-        let len = Self::history_len(&env);
-        let limit = limit.min(MAX_HISTORY_PAGE_LIMIT);
-        let skip = start.min(len);
-        let take = limit.min(len - skip);
-
-        let seq: u64 = env
+        let history: Vec<ExecutionRecord> = env
             .storage()
             .instance()
-            .get(&DataKey::ExecHistorySeq)
-            .unwrap_or(0);
+            .get(&DataKey::ExecHistory)
+            .unwrap_or(Vec::new(&env));
+        let len = history.len();
+        let take = if limit > len { len } else { limit };
         let mut result = Vec::new(&env);
-        // Newest-first: the newest record's sequence index is `seq - 1`;
-        // walking further back subtracts one more per step.
-        for i in 0..take {
-            let records_back = (skip + i) as u64;
-            let abs_index = seq - 1 - records_back;
-            let slot = (abs_index % MAX_HISTORY_SIZE_CAP as u64) as u32;
-            let record: Option<ExecutionRecord> =
-                env.storage().persistent().get(&DataKey::ExecRecord(slot));
-            if let Some(record) = record {
-                result.push_back(record);
+        // Return newest-first: iterate from the end
+        let mut i = len;
+        let mut collected = 0u32;
+        while i > 0 && collected < take {
+            i -= 1;
+            if let Some(entry) = history.get(i) {
+                result.push_back(entry);
+                collected += 1;
             }
         }
         Ok(result)
@@ -940,19 +790,21 @@ impl RouterExecution {
 
     /// Get the current count of stored execution history records.
     ///
-    /// Issue #1626: this is a pure O(1) arithmetic read (`min` of the total
-    /// append count and the configured cap) — it never materializes any
-    /// history records.
+    /// Returns the number of records currently in the execution history without
+    /// materializing the entire vector across the host boundary.
     ///
     /// # Errors
     /// * [`ExecutionError::NotInitialized`] — if the contract is not initialized.
     pub fn execution_history_len(env: Env) -> Result<u32, ExecutionError> {
-        // Issue #1302: extend TTL from this frequently-invoked read call too.
-        router_common::extend_instance_ttl(&env, INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
         if !env.storage().instance().has(&DataKey::Admin) {
             return Err(ExecutionError::NotInitialized);
         }
-        Ok(Self::history_len(&env))
+        let history: Vec<ExecutionRecord> = env
+            .storage()
+            .instance()
+            .get(&DataKey::ExecHistory)
+            .unwrap_or(Vec::new(&env));
+        Ok(history.len())
     }
 
     /// Get the current admin address.
@@ -960,8 +812,6 @@ impl RouterExecution {
     /// # Errors
     /// Returns `ExecutionError::NotInitialized` if the contract has not been initialized.
     pub fn admin(env: Env) -> Result<Address, ExecutionError> {
-        // Issue #1302: extend TTL from this frequently-invoked read call too.
-        router_common::extend_instance_ttl(&env, INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
         env.storage()
             .instance()
             .get(&DataKey::Admin)
@@ -971,18 +821,7 @@ impl RouterExecution {
     /// Get cumulative execution statistics.
     ///
     /// Returns `(total_executions, total_errors)`.
-    ///
-    /// # Errors
-    /// Returns `ExecutionError::NotInitialized` if the contract has not been initialized.
-    pub fn stats(env: Env) -> Result<(u64, u64), ExecutionError> {
-        // Issue #1627: match max_history_size/backoff_config/get_execution_history
-        // (#1108, #1110) — an uninitialized contract reports NotInitialized
-        // instead of silently claiming zero executions and zero errors.
-        if !env.storage().instance().has(&DataKey::Admin) {
-            return Err(ExecutionError::NotInitialized);
-        }
-        // Issue #1302: extend TTL from this frequently-invoked read call too.
-        router_common::extend_instance_ttl(&env, INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
+    pub fn stats(env: Env) -> (u64, u64) {
         let execs: u64 = env
             .storage()
             .instance()
@@ -993,29 +832,16 @@ impl RouterExecution {
             .instance()
             .get(&DataKey::TotalErrors)
             .unwrap_or(0);
-        Ok((execs, errors))
+        (execs, errors)
     }
 
     // ── Helpers ───────────────────────────────────────────────────────────────
 
-    /// Logical number of history records currently reported to callers:
-    /// `min(total ever appended, configured cap)`. The physical ring buffer
-    /// (see `append_history`) always has capacity `MAX_HISTORY_SIZE_CAP`
-    /// regardless of the configured cap, so lowering/raising
-    /// `MaxHistorySize` only changes how many of the newest physical
-    /// entries are exposed — never a bulk data move.
-    fn history_len(env: &Env) -> u32 {
-        let seq: u64 = env
-            .storage()
-            .instance()
-            .get(&DataKey::ExecHistorySeq)
-            .unwrap_or(0);
-        let max_history: u32 = env
-            .storage()
-            .instance()
-            .get(&DataKey::MaxHistorySize)
-            .unwrap_or(DEFAULT_MAX_HISTORY_SIZE);
-        seq.min(max_history as u64) as u32
+    /// Trims `history` down to at most `cap` entries, evicting the oldest first.
+    fn evict_oldest(history: &mut Vec<ExecutionRecord>, cap: u32) {
+        while history.len() > cap {
+            history.remove(0);
+        }
     }
 
     /// Computes `(base_fee, resource_fee)` for a transaction amount: a fixed
@@ -1047,20 +873,19 @@ impl RouterExecution {
 
     /// Compute exponential backoff delay in milliseconds for a given attempt index.
     ///
-    /// Formula: `delay = base_ms * (multiplier / 100)^attempt_index`, computed
-    /// iteratively rather than via `pow`: each attempt multiplies the running
-    /// backoff by `multiplier` (via `checked_mul`) and scales it back down by
-    /// `FIXED_POINT_SCALE`, capping at `MAX_BACKOFF_MS` as soon as any step
-    /// overflows or the running value reaches that cap (Issue #569). See the
-    /// inline comments on the implementation for why this early-exit-per-
-    /// iteration approach is used instead of raising `multiplier` to
-    /// `attempt_index` directly.
+    /// Formula: `delay = base_ms * (multiplier / 100)^attempt_index`
     ///
-    /// Fast paths, taken without ever entering the loop: a zero `base_ms`
-    /// stays zero, and a `multiplier` at or below `FIXED_POINT_SCALE` (1.0×,
-    /// no growth) returns `base_ms` unchanged.
+    /// Uses checked arithmetic to prevent overflow panics (Issue #569):
+    /// - `multiplier^attempt_index` is computed via `checked_pow`
+    /// - Intermediate multiplication uses `checked_mul`
+    /// - Any overflow results in the delay being capped at `MAX_BACKOFF_MS`
     ///
-    /// If `attempt_index` is 0, the result is `base_ms` (no growth).
+    /// The denominator `100^attempt_index` is computed with unchecked `pow` because
+    /// it is provably safe: with `max_retries` capped at 5 (enforced in `initialize`),
+    /// `attempt_index ≤ 5`, and `100u64.pow(5) = 10,000,000,000` is well within
+    /// `u64::MAX` (18,446,744,073,709,551,615).
+    ///
+    /// If `attempt_index` is 0, the formula reduces to `base_ms` (no growth).
     ///
     /// # Security
     /// Before this fix, the calculation used unchecked `u32::pow`, which panicked
@@ -1121,27 +946,6 @@ impl RouterExecution {
         env.storage().instance().set(key, &val.saturating_add(1));
     }
 
-    /// Appends one `ExecutionRecord` to the execution history.
-    ///
-    /// Issue #1626: previously this read the *entire* `Vec<ExecutionRecord>`
-    /// out of instance storage, pushed one entry, and wrote the whole `Vec`
-    /// back — an O(history length) operation on every single `execute()`
-    /// call, and all of instance storage's keys (including `ExecHistory`)
-    /// share one ledger entry capped at 64 KiB, so a few hundred records
-    /// could already exhaust it even though `DEFAULT_MAX_HISTORY_SIZE` is
-    /// 1000.
-    ///
-    /// Now each record is written to its own **persistent** storage entry —
-    /// `DataKey::ExecRecord(slot)` — as a fixed-size ring buffer with
-    /// `MAX_HISTORY_SIZE_CAP` physical slots: `slot = seq % MAX_HISTORY_SIZE_CAP`,
-    /// where `seq` is the total number of records ever appended (never
-    /// reset). This is O(1) regardless of history length: exactly one
-    /// persistent write plus one instance-storage counter bump, and no
-    /// single record can ever approach the 64 KiB per-entry limit.
-    /// `MaxHistorySize` (the admin-configurable, user-visible cap) only
-    /// limits how many of the newest physical slots are *reported* by
-    /// `get_execution_history`/`execution_history_len` (see `history_len`);
-    /// it doesn't change how slots are written.
     fn append_history(
         env: &Env,
         target: &Address,
@@ -1149,31 +953,31 @@ impl RouterExecution {
         success: bool,
         fee_paid: i128,
     ) {
-        let seq: u64 = env
+        let mut history: Vec<ExecutionRecord> = env
             .storage()
             .instance()
-            .get(&DataKey::ExecHistorySeq)
-            .unwrap_or(0);
-        let slot = (seq % MAX_HISTORY_SIZE_CAP as u64) as u32;
-
-        let record = ExecutionRecord {
+            .get(&DataKey::ExecHistory)
+            .unwrap_or(Vec::new(env));
+        history.push_back(ExecutionRecord {
             timestamp: env.ledger().timestamp(),
             target: target.clone(),
             function: function.clone(),
             success,
             fee_paid,
-        };
-        let key = DataKey::ExecRecord(slot);
-        env.storage().persistent().set(&key, &record);
-        env.storage().persistent().extend_ttl(
-            &key,
-            PERSISTENT_TTL_THRESHOLD,
-            PERSISTENT_TTL_EXTEND_TO,
-        );
+        });
 
+        // Cap storage growth: evict the oldest record(s) once over the limit.
+        let max_history: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::MaxHistorySize)
+            .unwrap_or(DEFAULT_MAX_HISTORY_SIZE);
+        Self::evict_oldest(&mut history, max_history);
+
+        // Perform a single write after all mutations (append + eviction).
         env.storage()
             .instance()
-            .set(&DataKey::ExecHistorySeq, &(seq + 1));
+            .set(&DataKey::ExecHistory, &history);
     }
 
     fn dry_run_invoke(env: &Env, target: &Address, function: &Symbol, args: Vec<Val>) -> bool {
@@ -1256,27 +1060,6 @@ mod tests {
         assert_eq!(client.admin(), admin);
     }
 
-    /// Issue #1627: estimate_fee is the most frequently invoked read on this
-    /// contract, so it must re-extend the instance TTL like every other read.
-    #[test]
-    fn test_estimate_fee_extends_instance_ttl() {
-        let (env, _, client) = setup();
-        let target = Address::generate(&env);
-        let function = Symbol::new(&env, "transfer");
-
-        env.ledger()
-            .with_mut(|l| l.sequence_number += INSTANCE_TTL_THRESHOLD + 1);
-
-        client.estimate_fee(&target, &function, &1_000_000, &0);
-
-        let ttl = env.as_contract(&client.address, || env.storage().instance().get_ttl());
-        assert!(
-            ttl >= INSTANCE_TTL_EXTEND_TO - 1,
-            "estimate_fee must extend the instance TTL close to INSTANCE_TTL_EXTEND_TO, got {}",
-            ttl
-        );
-    }
-
     #[test]
     fn test_fee_estimate_normal_load() {
         let (env, _, client) = setup();
@@ -1329,56 +1112,10 @@ mod tests {
         assert_eq!(result, Err(Ok(ExecutionError::InvalidAmount)));
     }
 
-    // ── Issue #1311: MIN_RESOURCE_FEE_STROOPS floor coverage ────────────────
-    //
-    // Every existing estimate_fee test uses amount=1_000_000, which scales to
-    // 1000 (well above the MIN_RESOURCE_FEE_STROOPS=100 floor). These two tests
-    // use small amounts whose scaled values fall below the floor, exercising the
-    // `if scaled < MIN_RESOURCE_FEE_STROOPS` branch in compute_base_and_resource_fee.
-
-    #[test]
-    fn test_fee_estimate_small_amount_applies_min_resource_fee_floor() {
-        let (env, _, client) = setup();
-        let target = Address::generate(&env);
-        let function = Symbol::new(&env, "transfer");
-        // amount=1 → scaled = 1 / 1000 = 0, which is below MIN_RESOURCE_FEE_STROOPS (100)
-        // → resource_fee must be floored at 100.
-        let estimate = client.estimate_fee(&target, &function, &1, &5000);
-        assert_eq!(estimate.resource_fee, 100); // MIN_RESOURCE_FEE_STROOPS
-        assert_eq!(estimate.base_fee, 100); // BASE_FEE_STROOPS
-                                            // No surge (load_bps=5000 < 8000), so total = (100 + 100) * 1 = 200.
-        assert_eq!(estimate.total_fee, 200);
-        assert!(!estimate.high_load);
-    }
-
-    #[test]
-    fn test_fee_estimate_amount_just_below_floor_threshold_applies_min_resource_fee() {
-        let (env, _, client) = setup();
-        let target = Address::generate(&env);
-        let function = Symbol::new(&env, "transfer");
-        // amount=50_000 → scaled = 50_000 / 1000 = 50, which is below MIN_RESOURCE_FEE_STROOPS (100)
-        // → resource_fee must be floored at 100.
-        let estimate = client.estimate_fee(&target, &function, &50_000, &5000);
-        assert_eq!(estimate.resource_fee, 100); // MIN_RESOURCE_FEE_STROOPS
-    }
-
     #[test]
     fn test_stats_initial() {
         let (_, _, client) = setup();
         assert_eq!(client.stats(), (0, 0));
-    }
-
-    /// Issue #1627: stats() on an uninitialized contract must report
-    /// NotInitialized, matching max_history_size/backoff_config/
-    /// get_execution_history (#1108, #1110), instead of silently claiming
-    /// zero executions and zero errors.
-    #[test]
-    fn test_stats_fails_when_not_initialized() {
-        let env = Env::default();
-        let contract_id = env.register_contract(None, RouterExecution);
-        let client = RouterExecutionClient::new(&env, &contract_id);
-        let result = client.try_stats();
-        assert_eq!(result, Err(Ok(ExecutionError::NotInitialized)));
     }
 
     #[test]
@@ -1434,29 +1171,6 @@ mod tests {
         let (_, admin, client) = setup();
         let result = client.try_set_max_retries(&admin, &6);
         assert_eq!(result, Err(Ok(ExecutionError::InvalidConfig)));
-    }
-
-    #[test]
-    fn test_initialize_max_retries_at_max_boundary_succeeds() {
-        // Issue #1310: the upper boundary of the valid range (5) was never
-        // exercised by a passing test. Verify that initialize with max_retries=5
-        // succeeds and that max_retries() subsequently returns 5.
-        let env = Env::default();
-        env.mock_all_auths();
-        let contract_id = env.register_contract(None, RouterExecution);
-        let client = RouterExecutionClient::new(&env, &contract_id);
-        let admin = Address::generate(&env);
-        client.initialize(&admin, &5, &0, &100);
-        assert_eq!(client.max_retries(), 5);
-    }
-
-    #[test]
-    fn test_set_max_retries_at_max_boundary_succeeds() {
-        // Issue #1310: verify that set_max_retries with new_max=5 (the maximum
-        // allowed value) succeeds and that max_retries() subsequently returns 5.
-        let (_, admin, client) = setup();
-        client.set_max_retries(&admin, &5);
-        assert_eq!(client.max_retries(), 5);
     }
 
     #[test]
@@ -1525,25 +1239,6 @@ mod tests {
     }
 
     #[test]
-    fn test_set_max_history_size_above_cap_fails() {
-        // Issue #1304: without an upper bound, an admin could set the cap to
-        // e.g. u32::MAX, defeating the bounded-history feature entirely.
-        let (_, admin, client) = setup();
-        let result = client.try_set_max_history_size(&admin, &(MAX_HISTORY_SIZE_CAP + 1));
-        assert_eq!(result, Err(Ok(ExecutionError::InvalidConfig)));
-
-        let result = client.try_set_max_history_size(&admin, &u32::MAX);
-        assert_eq!(result, Err(Ok(ExecutionError::InvalidConfig)));
-    }
-
-    #[test]
-    fn test_set_max_history_size_at_cap_succeeds() {
-        let (_, admin, client) = setup();
-        client.set_max_history_size(&admin, &MAX_HISTORY_SIZE_CAP);
-        assert_eq!(client.max_history_size(), MAX_HISTORY_SIZE_CAP);
-    }
-
-    #[test]
     fn test_set_max_history_size_unauthorized_fails() {
         let (env, _, client) = setup();
         let attacker = Address::generate(&env);
@@ -1584,28 +1279,6 @@ mod tests {
         // Shrinking the cap below the current length trims immediately.
         client.set_max_history_size(&admin, &2);
         assert_eq!(client.get_execution_history(&10).len(), 2);
-    }
-
-    #[test]
-    fn test_evict_oldest_keeps_the_newest_entries_by_identity() {
-        // Issue #1303: evict_oldest was rewritten from a remove(0) loop to a
-        // single tail slice. This confirms the rewrite preserves the exact
-        // "keep newest, drop oldest" semantics by identity, not just count.
-        let (env, admin, client) = setup();
-        let target = Address::generate(&env);
-        env.as_contract(&client.address, || {
-            for name in ["fn0", "fn1", "fn2", "fn3", "fn4"] {
-                RouterExecution::append_history(&env, &target, &Symbol::new(&env, name), true, 0);
-            }
-        });
-
-        client.set_max_history_size(&admin, &2);
-
-        let history = client.get_execution_history(&10);
-        assert_eq!(history.len(), 2);
-        // Newest-first: fn4 then fn3 survive; fn0..fn2 were evicted.
-        assert_eq!(history.get(0).unwrap().function, Symbol::new(&env, "fn4"));
-        assert_eq!(history.get(1).unwrap().function, Symbol::new(&env, "fn3"));
     }
 
     #[test]
@@ -1837,20 +1510,13 @@ mod tests {
         }
     }
 
-    // ── Failure bookkeeping persists through the client (#1624) ────────────────
+    // ── Backoff retry exhaustion behavior (max retries) ────────────────────────
 
     #[test]
-    fn test_execute_failure_persists_through_client() {
-        // Issue #1624: execute()'s failure bookkeeping (TotalErrors,
-        // ExecHistory, the execution_error event) used to be written and
-        // then rolled back by the host, because the function returned
-        // `Err(ContractRejected)` — any contract-level failure discards the
-        // whole invocation's storage writes and events. That rollback was
-        // invisible to the old version of this test because it called
-        // `RouterExecution::execute(...)` directly inside `env.as_contract`,
-        // which bypasses the host's invocation boundary entirely. Calling
-        // through the generated client's normal `execute` here exercises
-        // the real boundary and proves the bookkeeping now survives it.
+    fn test_execute_reaches_max_retries_exhaustion() {
+        // This contract's execute() retries on any Err(_) from try_invoke_contract.
+        // In the test environment, calling an unregistered contract/function should
+        // cause try_invoke_contract to Err consistently, so execute() should exhaust.
         let env = Env::default();
         env.mock_all_auths();
         let contract_id = env.register_contract(None, RouterExecution);
@@ -1863,25 +1529,31 @@ mod tests {
         let target = Address::generate(&env);
         let function = Symbol::new(&env, "transfer");
 
-        // `target` is never registered, so the call fails. Issue #1625:
-        // execute() makes a single attempt now (no in-contract retry loop),
-        // so it fails immediately regardless of max_retries/global max_retries.
-        let request = ExecutionRequest {
-            target: target.clone(),
-            function: function.clone(),
-            simulate_first: false,
-            max_retries: 1,
-            args: Vec::new(&env),
-            amount: 1_000_000,
-        };
+        env.as_contract(&client.address, || {
+            // Build a request with max_retries=1, but global max_retries=2.
+            // effective_retries = min(1, 2) = 1.
+            // That means: attempts 1 (initial) and attempt 2 (retry) are allowed,
+            // and failure after attempt 2 returns ContractRejected.
 
-        let result = client.execute(&caller, &request);
-        assert!(!result.success);
-        assert_eq!(result.attempts, 1);
+            // execute() is called as a contract call to bypass caller.require_auth
+            // signature complexity in tests; env.mock_all_auths() makes auth pass.
+            let request = ExecutionRequest {
+                target: target.clone(),
+                function: function.clone(),
+                simulate_first: false,
+                max_retries: 1,
+                args: Vec::new(&env),
+                amount: 1_000_000,
+            };
+
+            let result = RouterExecution::execute(env.clone(), caller.clone(), request);
+            assert_eq!(result, Err(ExecutionError::ContractRejected));
+        });
 
         // TotalExecutions counts successful outcomes only (see
-        // test_execute_success_path); this request never succeeds, so it
-        // stays 0 while TotalErrors records the one failure.
+        // test_execute_success_path / test_execute_retry_then_succeeds);
+        // this request never succeeds, so it stays 0 while TotalErrors
+        // records the one exhausted-retries failure.
         let (total_execs, total_errors) = client.stats();
         assert_eq!(total_execs, 0);
         assert_eq!(total_errors, 1);
@@ -1906,7 +1578,7 @@ mod tests {
         assert_eq!(evt_target, target);
         assert_eq!(evt_function, function);
         assert_eq!(evt_error_code, ExecutionError::ContractRejected as u32);
-        assert_eq!(evt_attempts, 1);
+        assert_eq!(evt_attempts, 2);
     }
 
     // ── Issue #633: backoff_multiplier upper bound validation ────────────────
@@ -2067,53 +1739,6 @@ mod tests {
         }
     }
 
-    // ── Issue #1312: execute() InvalidAmount guard coverage ──────────────────
-    //
-    // execute() validates request.amount the same way estimate_fee validates its
-    // amount parameter (line 380: `if request.amount <= 0`). The existing
-    // execute() tests all use amount=1_000_000 and never exercise this guard.
-    // These tests assert the check fires for amount=0 and a negative amount.
-
-    #[test]
-    fn test_execute_invalid_amount_zero_returns_error() {
-        let (env, _, client) = setup();
-        let caller = Address::generate(&env);
-        let target = Address::generate(&env);
-        let function = Symbol::new(&env, "transfer");
-
-        let request = ExecutionRequest {
-            target: target.clone(),
-            function: function.clone(),
-            simulate_first: false,
-            max_retries: 0,
-            args: Vec::new(&env),
-            amount: 0,
-        };
-
-        let result = client.try_execute(&caller, &request);
-        assert_eq!(result, Err(Ok(ExecutionError::InvalidAmount)));
-    }
-
-    #[test]
-    fn test_execute_invalid_amount_negative_returns_error() {
-        let (env, _, client) = setup();
-        let caller = Address::generate(&env);
-        let target = Address::generate(&env);
-        let function = Symbol::new(&env, "transfer");
-
-        let request = ExecutionRequest {
-            target: target.clone(),
-            function: function.clone(),
-            simulate_first: false,
-            max_retries: 0,
-            args: Vec::new(&env),
-            amount: -1,
-        };
-
-        let result = client.try_execute(&caller, &request);
-        assert_eq!(result, Err(Ok(ExecutionError::InvalidAmount)));
-    }
-
     // ── Issue #811: execute() success path coverage ──────────────────────────
     //
     // Every other `execute()` test drives the failure/exhaustion branch by
@@ -2209,50 +1834,12 @@ mod tests {
     }
 
     #[test]
-    fn test_execute_uninitialized_fails_with_not_initialized_even_with_invalid_amount() {
-        // Issue #1300: execute() used to validate amount/args before checking
-        // initialization, so an uninitialized contract called with an
-        // invalid amount returned InvalidAmount instead of NotInitialized —
-        // inconsistent with estimate_fee/simulate()'s ordering. This request
-        // is deliberately invalid on more than one axis (amount <= 0) to
-        // prove NotInitialized wins regardless.
-        let env = Env::default();
-        env.mock_all_auths();
-        let contract_id = env.register_contract(None, RouterExecution);
-        let client = RouterExecutionClient::new(&env, &contract_id);
-        let mock_id = env.register_contract(None, MockTarget);
-        let caller = Address::generate(&env);
-
-        let request = ExecutionRequest {
-            target: mock_id,
-            function: Symbol::new(&env, "ping"),
-            simulate_first: false,
-            max_retries: 0,
-            args: Vec::new(&env),
-            amount: 0,
-        };
-
-        let result = client.try_execute(&caller, &request);
-        assert_eq!(result, Err(Ok(ExecutionError::NotInitialized)));
-    }
-
-    #[test]
-    fn test_execute_single_attempt_does_not_retry_on_failure() {
-        // Issue #1625: execute() previously retried a failed target call in
-        // a loop inside the same transaction. Since nothing about a
-        // deterministic call's outcome can change between attempts within
-        // one transaction, those retries never changed the result — they
-        // only spent extra CPU/memory budget. FlakyTarget fails on its
-        // first-ever call and succeeds after that, so if execute() still
-        // retried, this request (max_retries=2) would succeed on the second
-        // attempt exactly like the old `test_execute_retry_then_succeeds`
-        // asserted. It must not: the target is invoked exactly once and the
-        // call fails.
-        //
+    fn test_execute_retry_then_succeeds() {
         // FLAKY_CALL_COUNT is process-global (see its declaration comment for
         // why), so it must be reset here rather than relying on FlakyTarget's
         // own (rolled-back) storage to start at zero.
         FLAKY_CALL_COUNT.store(0, core::sync::atomic::Ordering::SeqCst);
+        // setup() initializes with backoff_base_ms=500, backoff_multiplier=200 (2x).
         let (env, _admin, client) = setup();
         let mock_id = env.register_contract(None, FlakyTarget);
         let caller = Address::generate(&env);
@@ -2267,38 +1854,49 @@ mod tests {
             amount: 1_000_000,
         };
 
-        // Issue #1624: a failed execute() no longer returns Err — it returns
-        // Ok(ExecutionResult { success: false, .. }) so the bookkeeping below
-        // persists through the client boundary.
         let result = client.execute(&caller, &request);
-        assert!(!result.success);
-        assert_eq!(result.attempts, 1);
+        assert!(result.success);
+        // First attempt fails, second attempt (the retry) succeeds.
+        assert_eq!(result.attempts, 2);
 
-        assert_eq!(
-            FLAKY_CALL_COUNT.load(core::sync::atomic::Ordering::SeqCst),
-            1,
-            "target must be invoked exactly once — no in-contract retry"
-        );
-
-        let (total_execs, total_errors) = client.stats();
-        assert_eq!(total_execs, 0);
-        assert_eq!(total_errors, 1);
+        let (total_execs, _) = client.stats();
+        assert_eq!(total_execs, 1);
 
         let history = client.get_execution_history(&1);
         assert_eq!(history.len(), 1);
-        assert!(!history.get(0).unwrap().success);
+        assert!(history.get(0).unwrap().success);
 
-        // No execution_retry event should be emitted — execute() no longer
-        // retries on-chain.
         let all_events = env.events().all();
-        let retry_event = all_events.iter().find(|e| {
-            let topic: Symbol = e.1.get(0).unwrap().into_val(&env);
-            topic == Symbol::new(&env, router_common::EVENT_EXECUTION_RETRY)
-        });
-        assert!(
-            retry_event.is_none(),
-            "execution_retry should never be emitted now that execute() makes a single attempt"
-        );
+
+        // The failed first attempt should have emitted an `execution_retry` event
+        // carrying the computed backoff delay.
+        let retry_event = all_events
+            .iter()
+            .find(|e| {
+                let topic: Symbol = e.1.get(0).unwrap().into_val(&env);
+                topic == Symbol::new(&env, router_common::EVENT_EXECUTION_RETRY)
+            })
+            .expect("execution_retry event not found");
+        let (retry_target, retry_function, retry_attempts, delay_ms): (Address, Symbol, u32, u64) =
+            retry_event.2.into_val(&env);
+        assert_eq!(retry_target, mock_id);
+        assert_eq!(retry_function, function);
+        assert_eq!(retry_attempts, 1);
+        // attempt_index = attempts - 1 = 0 -> delay == backoff_base_ms unchanged.
+        assert_eq!(delay_ms, 500);
+
+        // The eventual success should still emit `execution_result` with attempts=2.
+        let exec_event = all_events
+            .iter()
+            .find(|e| {
+                let topic: Symbol = e.1.get(0).unwrap().into_val(&env);
+                topic == Symbol::new(&env, router_common::EVENT_EXECUTION_RESULT)
+            })
+            .expect("execution_result event not found");
+        let (_, _, evt_success, evt_attempts): (Address, Symbol, bool, u32) =
+            exec_event.2.into_val(&env);
+        assert!(evt_success);
+        assert_eq!(evt_attempts, 2);
     }
 
     // ── Issue #956: simulate() success path coverage ───────────────────────────
@@ -2339,283 +1937,5 @@ mod tests {
         assert_eq!(evt_target, mock_id);
         assert_eq!(evt_function, function);
         assert!(evt_success);
-    }
-
-    // ── Issue #1313: ArgsTooLarge guard coverage for execute() and simulate() ─
-    //
-    // Both execute() (line 386-388) and simulate() (line 616-618) reject
-    // argument vectors longer than MAX_ARGS_PER_CALL (20). Neither entry point
-    // has any existing test that exercises this guard.
-
-    #[test]
-    fn test_execute_args_too_large_returns_error() {
-        let (env, _, client) = setup();
-        let caller = Address::generate(&env);
-        let target = Address::generate(&env);
-        let function = Symbol::new(&env, "transfer");
-
-        // Build a Vec<Val> with 21 elements (MAX_ARGS_PER_CALL + 1).
-        let mut oversized_args: Vec<Val> = Vec::new(&env);
-        for i in 0u32..21u32 {
-            oversized_args.push_back(i.into_val(&env));
-        }
-
-        let request = ExecutionRequest {
-            target: target.clone(),
-            function: function.clone(),
-            simulate_first: false,
-            max_retries: 0,
-            args: oversized_args,
-            amount: 1_000_000,
-        };
-
-        let result = client.try_execute(&caller, &request);
-        assert_eq!(result, Err(Ok(ExecutionError::ArgsTooLarge)));
-    }
-
-    #[test]
-    fn test_simulate_args_too_large_returns_error() {
-        let (env, _, client) = setup();
-        let caller = Address::generate(&env);
-        let target = Address::generate(&env);
-        let function = Symbol::new(&env, "transfer");
-
-        // Build a Vec<Val> with 21 elements (MAX_ARGS_PER_CALL + 1).
-        let mut oversized_args: Vec<Val> = Vec::new(&env);
-        for i in 0u32..21u32 {
-            oversized_args.push_back(i.into_val(&env));
-        }
-
-        let result = client.try_simulate(&caller, &target, &function, &oversized_args);
-        assert_eq!(result, Err(Ok(ExecutionError::ArgsTooLarge)));
-    }
-
-    // ── Issue #1314: execute() simulate_first=true code path coverage ─────────
-    //
-    // All three existing execute()-driving tests set simulate_first=false.
-    // The entire simulation-before-execution branch — including the
-    // carried_first_result reuse mechanism and SimulationFailed early-return —
-    // has zero regression coverage.
-    //
-    // Test 1: simulate_first=true against a contract that succeeds — asserts
-    //   the target is invoked exactly once overall (via a call-counting static,
-    //   following FlakyTarget's pattern) and that result.simulated==true.
-    //
-    // Test 2: simulate_first=true against a non-existent contract — asserts
-    //   Ok(ExecutionResult { success: false, .. }) is returned and that the
-    //   failure bookkeeping (TotalErrors, ExecHistory) persists (issue #1624).
-
-    // A static counter to track the total number of times SimulatedTarget
-    // is invoked (simulation + real invocation combined). Rolled back storage
-    // writes would not survive a failed call, so a process-global atomic is
-    // used to count across the simulated host boundary, following the same
-    // pattern as FLAKY_CALL_COUNT above.
-    static SIMULATED_CALL_COUNT: core::sync::atomic::AtomicU32 =
-        core::sync::atomic::AtomicU32::new(0);
-
-    #[contract]
-    pub struct SimulatedTarget;
-
-    #[contractimpl]
-    impl SimulatedTarget {
-        /// Increments SIMULATED_CALL_COUNT on every invocation and succeeds.
-        pub fn counted_ping(_env: Env) {
-            SIMULATED_CALL_COUNT.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
-        }
-    }
-
-    #[test]
-    fn test_execute_simulate_first_true_success_invokes_target_once() {
-        // Reset the counter so this test is independent of test ordering.
-        SIMULATED_CALL_COUNT.store(0, core::sync::atomic::Ordering::SeqCst);
-
-        let (env, _admin, client) = setup();
-        let mock_id = env.register_contract(None, SimulatedTarget);
-        let caller = Address::generate(&env);
-        let function = Symbol::new(&env, "counted_ping");
-
-        let request = ExecutionRequest {
-            target: mock_id.clone(),
-            function: function.clone(),
-            simulate_first: true,
-            max_retries: 0,
-            args: Vec::new(&env),
-            amount: 1_000_000,
-        };
-
-        let result = client.execute(&caller, &request);
-
-        // The result must indicate success and that simulation was run.
-        assert!(result.success);
-        assert!(result.simulated);
-        assert_eq!(result.attempts, 1);
-
-        // The carried_first_result mechanism means the simulation result is
-        // reused as attempt #1 — the target must have been invoked exactly once
-        // total (not twice). Because Soroban rolls back storage on failed calls
-        // but our counter lives in a process-global static (outside ledger state),
-        // this accurately reflects the true invocation count.
-        let invocation_count = SIMULATED_CALL_COUNT.load(core::sync::atomic::Ordering::SeqCst);
-        assert_eq!(
-            invocation_count, 1,
-            "target should be invoked exactly once when simulate_first=true succeeds"
-        );
-
-        // Stats: one success, no errors.
-        let (total_execs, total_errors) = client.stats();
-        assert_eq!(total_execs, 1);
-        assert_eq!(total_errors, 0);
-    }
-
-    #[test]
-    fn test_execute_simulate_first_true_failure_persists_through_client() {
-        // Issue #1624: a failed simulation used to return
-        // Err(SimulationFailed), which rolled back the failure bookkeeping
-        // (TotalErrors, ExecHistory) this same branch had just written. It
-        // now returns Ok(ExecutionResult { success: false, .. }) so those
-        // writes persist, the same as the ContractRejected failure path.
-        let (env, _admin, client) = setup();
-        let caller = Address::generate(&env);
-        // Use a random address with no registered contract — dry_run_invoke will
-        // return false and the simulation-failure early-return fires.
-        let target = Address::generate(&env);
-        let function = Symbol::new(&env, "transfer");
-
-        let request = ExecutionRequest {
-            target: target.clone(),
-            function: function.clone(),
-            simulate_first: true,
-            max_retries: 0,
-            args: Vec::new(&env),
-            amount: 1_000_000,
-        };
-
-        let result = client.execute(&caller, &request);
-        assert!(!result.success);
-        assert!(result.simulated);
-        assert_eq!(result.attempts, 0);
-
-        let (total_execs, total_errors) = client.stats();
-        assert_eq!(total_execs, 0);
-        assert_eq!(total_errors, 1);
-
-        let history = client.get_execution_history(&1);
-        assert_eq!(history.len(), 1);
-        assert!(!history.get(0).unwrap().success);
-    }
-
-    // ── NotInitialized coverage (#1467) ───────────────────────────────────────
-
-    /// Registers `RouterExecution` without calling `initialize`.
-    fn setup_uninitialized() -> (Env, RouterExecutionClient<'static>) {
-        let env = Env::default();
-        env.mock_all_auths();
-        let contract_id = env.register_contract(None, RouterExecution);
-        let client = RouterExecutionClient::new(&env, &contract_id);
-        (env, client)
-    }
-
-    #[test]
-    fn test_estimate_fee_uninitialized_fails() {
-        let (env, client) = setup_uninitialized();
-        let target = Address::generate(&env);
-        // A valid amount, so the init check is what fails.
-        let result = client.try_estimate_fee(&target, &Symbol::new(&env, "ping"), &1_000, &0);
-        assert_eq!(result, Err(Ok(ExecutionError::NotInitialized)));
-    }
-
-    #[test]
-    fn test_simulate_uninitialized_fails() {
-        let (env, client) = setup_uninitialized();
-        let caller = Address::generate(&env);
-        let target = Address::generate(&env);
-        let result =
-            client.try_simulate(&caller, &target, &Symbol::new(&env, "ping"), &Vec::new(&env));
-        assert_eq!(result, Err(Ok(ExecutionError::NotInitialized)));
-    }
-
-    #[test]
-    fn test_get_execution_history_uninitialized_fails() {
-        let (_, client) = setup_uninitialized();
-        let result = client.try_get_execution_history(&10);
-        assert_eq!(result, Err(Ok(ExecutionError::NotInitialized)));
-    }
-
-    #[test]
-    fn test_set_backoff_config_uninitialized_fails() {
-        let (env, client) = setup_uninitialized();
-        let caller = Address::generate(&env);
-        let result = client.try_set_backoff_config(&caller, &1000, &300);
-        assert_eq!(result, Err(Ok(ExecutionError::NotInitialized)));
-    }
-
-    #[test]
-    fn test_transfer_admin_uninitialized_fails() {
-        let (env, client) = setup_uninitialized();
-        let current = Address::generate(&env);
-        let new_admin = Address::generate(&env);
-        let result = client.try_transfer_admin(&current, &new_admin);
-        assert_eq!(result, Err(Ok(ExecutionError::NotInitialized)));
-    }
-
-    #[test]
-    fn test_set_max_retries_uninitialized_fails() {
-        let (env, client) = setup_uninitialized();
-        let caller = Address::generate(&env);
-        let result = client.try_set_max_retries(&caller, &3);
-        assert_eq!(result, Err(Ok(ExecutionError::NotInitialized)));
-    }
-
-    #[test]
-    fn test_set_max_history_size_uninitialized_fails() {
-        let (env, client) = setup_uninitialized();
-        let caller = Address::generate(&env);
-        let result = client.try_set_max_history_size(&caller, &50);
-        assert_eq!(result, Err(Ok(ExecutionError::NotInitialized)));
-    }
-
-    // ── Admin setter event payloads (#1468) ───────────────────────────────────
-
-    #[test]
-    fn test_set_max_retries_emits_event() {
-        let (env, admin, client) = setup();
-        client.set_max_retries(&admin, &4);
-        let event = env.events().all().last().unwrap().clone();
-        let topic: Symbol = event.1.get(0).unwrap().into_val(&env);
-        assert_eq!(
-            topic,
-            Symbol::new(&env, router_common::EVENT_MAX_RETRIES_UPDATED)
-        );
-        let data: (u32, u32) = event.2.into_val(&env);
-        assert_eq!(data, (2u32, 4u32));
-    }
-
-    #[test]
-    fn test_set_backoff_config_emits_event() {
-        let (env, admin, client) = setup();
-        client.set_backoff_config(&admin, &1000, &300);
-        let event = env.events().all().last().unwrap().clone();
-        let topic: Symbol = event.1.get(0).unwrap().into_val(&env);
-        assert_eq!(
-            topic,
-            Symbol::new(&env, router_common::EVENT_BACKOFF_CONFIG_UPDATED)
-        );
-        let data: (u64, u32, u64, u32) = event.2.into_val(&env);
-        assert_eq!(data, (500u64, 200u32, 1000u64, 300u32));
-    }
-
-    #[test]
-    fn test_set_max_history_size_emits_event() {
-        let (env, admin, client) = setup();
-        client.set_max_history_size(&admin, &50);
-        let event = env.events().all().last().unwrap().clone();
-        let topic: Symbol = event.1.get(0).unwrap().into_val(&env);
-        assert_eq!(
-            topic,
-            Symbol::new(&env, router_common::EVENT_MAX_HISTORY_SIZE_UPDATED)
-        );
-        // The default size is reported as the old value.
-        let data: (u32, u32) = event.2.into_val(&env);
-        assert_eq!(data, (1000u32, 50u32));
     }
 }

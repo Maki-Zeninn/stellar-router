@@ -12,7 +12,7 @@
 //! - Admin-controlled with ownership transfer
 
 use soroban_sdk::{
-    contract, contracterror, contractimpl, contracttype, Address, BytesN, Env, String, Symbol, Val, Vec,
+    contract, contracterror, contractimpl, contracttype, Address, Env, String, Symbol, Val, Vec,
 };
 
 // ── Storage Keys ──────────────────────────────────────────────────────────────
@@ -81,10 +81,6 @@ pub enum RegistryError {
     /// [`RouterRegistry::deprecate_many`] when `entries` exceeds
     /// `MAX_BULK_BATCH_SIZE`.
     BatchTooLarge = 13,
-    /// Returned by the registration entry points when `name` is empty,
-    /// whitespace-only, longer than 64 bytes, or contains characters
-    /// outside `[A-Za-z0-9/-]`.
-    InvalidName = 14,
 }
 
 // ── Constants ─────────────────────────────────────────────────────────────────
@@ -97,8 +93,6 @@ pub enum RegistryError {
 /// and the buffer declaration (`[0u8; MAX_CONSTRAINT_LEN]`) must use this
 /// constant so they stay in sync — a mismatch would cause a panic on
 /// out-of-bounds indexing at runtime.
-const MAX_PAGE_LIMIT: u32 = 100;
-
 const MAX_CONSTRAINT_LEN: usize = 32;
 
 /// Minimum remaining TTL (in ledgers) before instance storage is extended.
@@ -157,25 +151,6 @@ pub struct RouterRegistry;
 
 #[contractimpl]
 impl RouterRegistry {
-    /// Replace this contract's WASM after authenticating the configured admin.
-    ///
-    /// The hash must refer to WASM uploaded to the network before this call.
-    /// Instance storage is preserved by Soroban's in-place upgrade operation.
-    pub fn upgrade(
-        env: Env,
-        caller: Address,
-        new_wasm_hash: BytesN<32>,
-    ) -> Result<(), RegistryError> {
-        caller.require_auth();
-        router_common::require_admin_simple!(&env, &caller, &DataKey::Admin, RegistryError)?;
-        let event_hash = new_wasm_hash.clone();
-        env.deployer().update_current_contract_wasm(new_wasm_hash);
-        env.events().publish(
-            (Symbol::new(&env, router_common::EVENT_UPGRADED),),
-            (caller, event_hash),
-        );
-        Ok(())
-    }
     /// Initialize the registry with an admin address.
     ///
     /// Must be called exactly once before any other function. Sets the admin
@@ -322,10 +297,7 @@ impl RouterRegistry {
             }
         }
 
-        // `validate_registration` already ran above, so write directly
-        // rather than re-validating via `register_entry`.
-        Self::write_entry(&env, &caller, name, address, version);
-        Ok(())
+        Self::register_entry(&env, &caller, name, address, version)
     }
 
     /// Register multiple contract entries in one call.
@@ -390,11 +362,6 @@ impl RouterRegistry {
                         idx,
                         Self::registry_error_to_batch(&env, RegistryError::AlreadyRegistered),
                     );
-                    // #1444: emit the aggregate completion event on every
-                    // early-return path, not just the validate_registration
-                    // one below, so event-only subscribers can always see
-                    // that the batch ran.
-                    Self::emit_bulk_register_completed(&env, &caller, &result);
                     return Ok(result);
                 }
                 // #1443: also reject a version that is not strictly greater
@@ -824,22 +791,13 @@ impl RouterRegistry {
     /// A [`Vec<u32>`] of version numbers. Returns an empty vector if `name`
     /// has no registered versions.
     pub fn versions(env: Env, name: String) -> Vec<u32> {
-        Self::versions_paginated(env, name, 0, MAX_PAGE_LIMIT)
-    }
-
-    pub fn versions_paginated(env: Env, name: String, start: u32, limit: u32) -> Vec<u32> {
         router_common::extend_instance_ttl(&env, INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
         // Invariant: versions for a given `name` are stored in ascending order.
         //
         // This is guaranteed by `register_entry()` enforcing that each new
         // `version` is strictly greater than all existing versions for the
         // same name and then appending to the end of the stored list.
-        let versions = Self::get_versions_list(&env, &name);
-        let mut page = Vec::new(&env);
-        let end = start.saturating_add(limit.min(MAX_PAGE_LIMIT)).min(versions.len());
-        let mut i = start;
-        while i < end { page.push_back(versions.get(i).unwrap()); i += 1; }
-        page
+        Self::get_versions_list(&env, &name)
     }
 
     /// Get all contract entries for a name.
@@ -854,16 +812,8 @@ impl RouterRegistry {
     /// # Returns
     /// A [`Vec<ContractEntry>`] of all entries for `name`.
     pub fn get_all_versions(env: Env, name: String) -> Vec<ContractEntry> {
-        Self::get_all_versions_paginated(env, name, 0, MAX_PAGE_LIMIT)
-    }
-
-    pub fn get_all_versions_paginated(
-        env: Env, name: String, start: u32, limit: u32,
-    ) -> Vec<ContractEntry> {
         router_common::extend_instance_ttl(&env, INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
         let versions = Self::get_versions_list(&env, &name);
-        let limit = limit.min(MAX_PAGE_LIMIT);
-        let mut skipped = 0u32;
         let mut entries = Vec::new(&env);
         for v in versions.iter() {
             if let Some(entry) = env
@@ -871,8 +821,6 @@ impl RouterRegistry {
                 .instance()
                 .get(&DataKey::Entry(name.clone(), v))
             {
-                if skipped < start { skipped += 1; continue; }
-                if entries.len() >= limit { break; }
                 entries.push_back(entry);
             }
         }
@@ -890,17 +838,11 @@ impl RouterRegistry {
     /// # Returns
     /// A [`Vec<String>`] of all registered contract names.
     pub fn get_all_names(env: Env) -> Vec<String> {
-        Self::get_all_names_paginated(env, 0, MAX_PAGE_LIMIT)
-    }
-
-    pub fn get_all_names_paginated(env: Env, start: u32, limit: u32) -> Vec<String> {
         router_common::extend_instance_ttl(&env, INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
-        let names: Vec<String> = env.storage().instance().get(&DataKey::ContractNames).unwrap_or_else(|| Vec::new(&env));
-        let mut page = Vec::new(&env);
-        let end = start.saturating_add(limit.min(MAX_PAGE_LIMIT)).min(names.len());
-        let mut i = start;
-        while i < end { page.push_back(names.get(i).unwrap()); i += 1; }
-        page
+        env.storage()
+            .instance()
+            .get(&DataKey::ContractNames)
+            .unwrap_or_else(|| Vec::new(&env))
     }
 
     /// Find the registry entry for a given contract address (O(1) reverse lookup).
@@ -925,23 +867,17 @@ impl RouterRegistry {
 
     // ── Helpers ───────────────────────────────────────────────────────────────
 
-    /// Aggregate completion event for `bulk_register`, published under the
-    /// registry-specific `bulk_register_completed` topic so a subscriber
-    /// watching only the event stream can see that a batch ran (and how it
-    /// went) even when every item in it failed — per-item events alone don't
-    /// cover that.
-    ///
-    /// This deliberately does NOT reuse `router-multicall`'s `batch_executed`
-    /// topic: that topic carries a different payload shape, and sharing it
-    /// would force indexers to know which contract emitted an event in order
-    /// to decode it (issue #1644).
+    /// Aggregate completion event for `bulk_register`, mirroring
+    /// `router-multicall`'s `batch_executed` event so a subscriber watching
+    /// only the event stream can see that a batch ran (and how it went) even
+    /// when every item in it failed — per-item events alone don't cover that.
     fn emit_bulk_register_completed(
         env: &Env,
         caller: &Address,
         result: &router_common::BatchResult,
     ) {
         env.events().publish(
-            (Symbol::new(env, router_common::EVENT_BULK_REGISTER_COMPLETED),),
+            (Symbol::new(env, router_common::EVENT_BATCH_EXECUTED),),
             (
                 caller.clone(),
                 soroban_sdk::String::from_str(env, "bulk_register"),
@@ -951,16 +887,15 @@ impl RouterRegistry {
         );
     }
 
-    /// Aggregate completion event for `deprecate_many`, published under the
-    /// registry-specific `deprecate_many_completed` topic — see
-    /// `emit_bulk_register_completed` for why this is not `batch_executed`.
+    /// Aggregate completion event for `deprecate_many` — see
+    /// `emit_bulk_register_completed`.
     fn emit_deprecate_many_completed(
         env: &Env,
         caller: &Address,
         result: &router_common::BatchResult,
     ) {
         env.events().publish(
-            (Symbol::new(env, router_common::EVENT_DEPRECATE_MANY_COMPLETED),),
+            (Symbol::new(env, router_common::EVENT_BATCH_EXECUTED),),
             (
                 caller.clone(),
                 soroban_sdk::String::from_str(env, "deprecate_many"),
@@ -1003,7 +938,6 @@ impl RouterRegistry {
             RegistryError::BatchTooLarge => router_common::BatchItemError::Custom(
                 soroban_sdk::String::from_str(env, "BatchTooLarge"),
             ),
-            RegistryError::InvalidName => router_common::BatchItemError::InvalidName,
         }
     }
 

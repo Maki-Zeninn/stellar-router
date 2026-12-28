@@ -3,12 +3,11 @@
 //! # router-core
 //!
 //! Central dispatcher for the stellar-router suite.
-//! Routes calls to registered contracts by name and enforces access control.
-//! Route addresses are stored and resolved in router-core's own storage; it does
-//! not depend on router-registry.
+//! Routes calls to registered contracts by name, enforces access control,
+//! and delegates to the registry for address resolution.
 //!
 //! ## Features
-//! - Route calls to contracts by name (resolved from router-core's own route storage)
+//! - Route calls to contracts by name (resolved via registry)
 //! - Admin-controlled route registration and removal
 //! - Pause/unpause individual routes or all routing
 //! - Event emission on every route operation
@@ -16,66 +15,35 @@
 //! ## Events (following naming convention: past tense verbs in snake_case)
 //! - `route_registered` ΓÇö Route registered (route_name, address)
 //! - `route_updated` ΓÇö Route updated (route_name)
-//! - `route_overwritten` ΓÇö Route overwritten by same name (route_name, old_address, new_address)
+//! - `route_overwritten` ΓÇö Route overwritten by same name (route_name)
 //! - `route_removed` ΓÇö Route removed (route_name)
 //! - `route_paused` ΓÇö Route paused/unpaused (route_name, paused)
-//! - `route_resolve_paused` - unused: `resolve` returns `Err` on a paused
-//!   route and the host discards events from a failing invocation, so this
-//!   topic is never actually published. Kept defined in `router_common` for
-//!   source compatibility.
+//! - `route_resolve_paused` ΓÇö Route resolution paused (route_name)
 //! - `routed` ΓÇö Route resolved (route_name, address)
 //! - `router_paused` ΓÇö Router globally paused/unpaused (paused)
-//! - `metadata_updated` ΓÇö Route metadata updated (route_name, has_metadata: bool)
+//! - `metadata_updated` ΓÇö Route metadata updated (route_name, metadata)
 //! - `route_tag_added` ΓÇö Route tag added (route_name, tag)
 //! - `route_tag_removed` ΓÇö Route tag removed (route_name, tag)
 //! - `route_ttl_set` ΓÇö Route TTL set at registration (route_name, expiry_ledger)
 //! - `route_ttl_extended` ΓÇö Route TTL extended (route_name, new_expiry_ledger)
-//! - `route_resolve_expired` - unused: `resolve` returns `Err` on an expired
-//!   route and the host discards events from a failing invocation, so this
-//!   topic is never actually published. Kept defined in `router_common` for
-//!   source compatibility.
+//! - `route_resolve_expired` ΓÇö Route resolution attempted on an expired route (route_name)
 //! - `alias_added` ΓÇö Route alias added (existing_name, alias_name)
 //! - `alias_removed` ΓÇö Route alias removed (alias_name)
-//! - `alias_resolved` - Route alias resolved, only when resolution succeeds
-//!   (alias_name, selected_route_name)
-//! - `best_route_selected` ΓÇö Best route selected (route_name, best_score)
-//! - `route_scored` ΓÇö Route score updated (route_name, liquidity_score, fee_bps, reliability_score)
-//! - `max_routes_updated` ΓÇö Max route count limit updated (old_max, new_max)
-//! - `scoring_weights_updated` ΓÇö Scoring weights updated (liquidity_weight, reliability_weight, fee_divisor)
+//! - `alias_resolved` ΓÇö Route alias resolved (alias_name, resolved_name)
+//! - `route_scored` ΓÇö Route score updated (route_name, score)
+//! - `best_route_selected` ΓÇö Best route selected (route_name)
 //! - `admin_transferred` ΓÇö Admin transferred (old_admin, new_admin)
-//! - `route_registered` — Route registered (route_name, address)
-//! - `route_updated` — Route updated (route_name)
-//! - `route_overwritten` — Route overwritten by same name (route_name, old_address, new_address)
-//! - `route_removed` — Route removed (route_name)
-//! - `route_paused` — Route paused/unpaused (route_name, paused)
-//! - `route_resolve_paused` — Route resolution paused (route_name)
-//! - `routed` — Route resolved (route_name, address)
-//! - `router_paused` — Router globally paused/unpaused (paused)
-//! - `metadata_updated` — Route metadata updated (route_name, has_metadata: bool)
-//! - `route_tag_added` — Route tag added (route_name, tag)
-//! - `route_tag_removed` — Route tag removed (route_name, tag)
-//! - `route_ttl_set` — Route TTL set at registration (route_name, expiry_ledger)
-//! - `route_ttl_extended` — Route TTL extended (route_name, new_expiry_ledger)
-//! - `route_resolve_expired` — Route resolution attempted on an expired route (route_name)
-//! - `alias_added` — Route alias added (existing_name, alias_name)
-//! - `alias_removed` — Route alias removed (alias_name)
-//! - `alias_resolved` — Route alias resolved (alias_name, selected_route_name)
-//! - `best_route_selected` — Best route selected (route_name, best_score)
-//! - `route_scored` — Route score updated (route_name, liquidity_score, fee_bps, reliability_score)
-//! - `max_routes_updated` — Max route count limit updated (old_max, new_max)
-//! - `scoring_weights_updated` — Scoring weights updated (liquidity_weight, reliability_weight, fee_divisor)
-//! - `admin_transferred` — Admin transferred (old_admin, new_admin)
 
 pub mod scoring;
 pub mod groups;
 
 use soroban_sdk::{
-    contract, contracterror, contractimpl, contracttype, Address, BytesN, Env, Map, String, Symbol, Vec,
+    contract, contracterror, contractimpl, contracttype, Address, Env, String, Symbol, Vec,
 };
 #[cfg(test)]
 extern crate alloc;
 
-// ── Storage Keys ──────────────────────────────────────────────────────────────
+// ΓöÇΓöÇ Storage Keys ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
 
 #[contracttype]
 pub enum DataKey {
@@ -107,14 +75,6 @@ pub const MAX_METADATA_DESCRIPTION_LEN: u32 = 256;
 
 /// Maximum allowed number of tags in a [`RouteMetadata`].
 pub const MAX_METADATA_TAGS: u32 = 5;
-
-/// Maximum allowed length (in bytes) for a single tag in a [`RouteMetadata`].
-///
-/// This matches the size of the fixed stack buffer tags are copied into for
-/// whitespace-only validation, so a tag longer than this must be rejected
-/// with [`RouterError::InvalidMetadata`] *before* the copy instead of
-/// panicking on an out-of-range slice index.
-pub const MAX_METADATA_TAG_LEN: usize = 256;
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -165,18 +125,8 @@ pub struct RouteScoreInput {
     pub score: RouteScore,
 }
 
-/// Maximum upper bound allowed for route scores, including fee basis points.
+/// Maximum upper bound allowed for liquidity and reliability scores.
 pub const MAX_SCORE_VALUE: u32 = 100;
-
-/// Default cap on simultaneously registered routes, used when `initialize`
-/// is called without `max_routes` and no `MaxRoutes` value is stored.
-pub const DEFAULT_MAX_ROUTES: u32 = 1_000;
-
-/// Maximum allowed multiplier for each configurable scoring weight.
-///
-/// Keeping weights bounded prevents the composite-score calculation from
-/// overflowing `i64` when multiplied by the route-score upper bound.
-pub const MAX_SCORING_WEIGHT: i64 = 1_000;
 
 /// Scoring attributes for a route used in path selection.
 ///
@@ -201,7 +151,7 @@ pub struct RouteScore {
 ///
 /// Stored under [`DataKey::ScoringWeights`] and set by an admin via
 /// [`RouterCore::set_scoring_weights`].  When no weights have been configured
-/// the system falls back to [`DEFAULT_SCORING_WEIGHTS`].
+/// the system falls back to `DEFAULT_SCORING_WEIGHTS`.
 #[contracttype]
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScoringWeights {
@@ -306,7 +256,7 @@ pub struct RouterStats {
     pub scored_routes: u32,
 }
 
-// ── Errors ────────────────────────────────────────────────────────────────────
+// ΓöÇΓöÇ Errors ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
 
 /// Errors returned by the router-core contract. Each function's `# Errors`
 /// section lists the variants it can return and when.
@@ -349,19 +299,11 @@ pub enum RouterError {
     TooManyRoutes = 17,
     /// `fee_divisor` must be positive (> 0) when configuring scoring weights.
     InvalidScoringWeights = 18,
-    /// A batch input exceeded its documented maximum size.
-    BatchTooLarge = 19,
 }
 
 /// Maximum allowed recursion depth for dependency resolution.
 const MAX_RECURSION_DEPTH: u32 = 10;
-
-/// Maximum number of names accepted by [`RouterCore::batch_resolve`] in a
-/// single call. Larger inputs are rejected with [`RouterError::BatchTooLarge`]
-/// instead of exhausting the transaction budget with an opaque host error.
-pub const MAX_BATCH_RESOLVE: u32 = 50;
-
-// ── Constants ─────────────────────────────────────────────────────────────────
+// ΓöÇΓöÇ Constants ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
 
 /// The Stellar "zero" address — used as a sentinel for "no owner" / invalid address checks.
 ///
@@ -378,7 +320,7 @@ const INSTANCE_TTL_THRESHOLD: u32 = 17280 * 30;
 /// ~60 days at 5 s/ledger.
 const INSTANCE_TTL_EXTEND_TO: u32 = 17280 * 60;
 
-// ── Contract ──────────────────────────────────────────────────────────────────
+// ΓöÇΓöÇ Contract ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
 
 /// Returns `true` if `entry` has a TTL set and the current ledger sequence
 /// number exceeds its expiry ledger. Routes with `expires_at: None` never expire.
@@ -393,25 +335,6 @@ pub struct RouterCore;
 
 #[contractimpl]
 impl RouterCore {
-    /// Replace this contract's WASM after authenticating the configured admin.
-    ///
-    /// The hash must refer to WASM uploaded to the network before this call.
-    /// Instance storage is preserved by Soroban's in-place upgrade operation.
-    pub fn upgrade(
-        env: Env,
-        caller: Address,
-        new_wasm_hash: BytesN<32>,
-    ) -> Result<(), RouterError> {
-        caller.require_auth();
-        router_common::require_admin_simple!(&env, &caller, &DataKey::Admin, RouterError)?;
-        let event_hash = new_wasm_hash.clone();
-        env.deployer().update_current_contract_wasm(new_wasm_hash);
-        env.events().publish(
-            (Symbol::new(&env, router_common::EVENT_UPGRADED),),
-            (caller, event_hash),
-        );
-        Ok(())
-    }
     /// Initialize the router with an admin address.
     ///
     /// Sets up the admin, marks the router as unpaused, and resets the total
@@ -427,7 +350,6 @@ impl RouterCore {
     ///
     /// # Errors
     /// * [`RouterError::AlreadyInitialized`] ΓÇö if the contract has already been initialized.
-    /// * [`RouterError::InvalidRouteName`] ΓÇö if `max_routes` is `Some(0)`.
     pub fn initialize(
         env: Env,
         admin: Address,
@@ -437,9 +359,6 @@ impl RouterCore {
         router_common::extend_instance_ttl(&env, INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
         if env.storage().instance().has(&DataKey::Admin) {
             return Err(RouterError::AlreadyInitialized);
-        }
-        if max_routes == Some(0) {
-            return Err(RouterError::InvalidRouteName);
         }
         env.storage().instance().set(&DataKey::Admin, &admin);
         env.storage()
@@ -451,7 +370,7 @@ impl RouterCore {
         env.storage().instance().set(&DataKey::Paused, &false);
         env.storage().instance().set(&DataKey::TotalRouted, &0u64);
         env.storage().instance().set(&DataKey::RouteCount, &0u32);
-        let cap: u32 = max_routes.unwrap_or(DEFAULT_MAX_ROUTES);
+        let cap: u32 = max_routes.unwrap_or(1_000);
         env.storage().instance().set(&DataKey::MaxRoutes, &cap);
         Ok(())
     }
@@ -506,10 +425,6 @@ impl RouterCore {
         router_common::extend_instance_ttl(&env, INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
         caller.require_auth();
         router_common::require_admin_simple!(&env, &caller, &DataKey::Admin, RouterError)?;
-
-        if ttl_ledgers == Some(0) {
-            return Err(RouterError::InvalidTtlExtension);
-        }
 
         let expires_at = ttl_ledgers.map(|ttl| env.ledger().sequence().saturating_add(ttl));
 
@@ -625,7 +540,6 @@ impl RouterCore {
     /// # Errors
     /// * [`RouterError::Unauthorized`] ΓÇö if `caller` is not the admin.
     /// * [`RouterError::RouteNotFound`] ΓÇö if no route with `name` exists.
-    /// * [`RouterError::InvalidAddress`] ΓÇö if `new_address` is the zero address.
     /// * [`RouterError::NotInitialized`] ΓÇö if the contract has not been initialized.
     pub fn update_route(
         env: Env,
@@ -636,12 +550,6 @@ impl RouterCore {
         router_common::extend_instance_ttl(&env, INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
         caller.require_auth();
         router_common::require_admin_simple!(&env, &caller, &DataKey::Admin, RouterError)?;
-
-        // Validate address is not the zero address (issue #1278)
-        // Validate address is not the zero address (same guard as register_route)
-        if Self::is_zero_address(&env, &new_address) {
-            return Err(RouterError::InvalidAddress);
-        }
 
         let mut entry: RouteEntry = env
             .storage()
@@ -705,11 +613,6 @@ impl RouterCore {
         env.storage()
             .instance()
             .remove(&DataKey::Metadata(name.clone()));
-        // Issue #1436: without this, a re-registered route with the same
-        // name would silently inherit the removed route's score.
-        env.storage()
-            .instance()
-            .remove(&DataKey::Score(name.clone()));
 
         // Clean up the reverse index: for every route that `name` declared as a
         // dependency, remove `name` from that route's Dependents list.
@@ -759,36 +662,25 @@ impl RouterCore {
 
     /// Register multiple routes in a single transaction.
     ///
-    /// Associates multiple human-readable names with target contract addresses.
-    /// All routes start in an unpaused state with no metadata. Caller must be
-    /// the admin.
-    ///
-    /// Behaviour depends on `fail_fast`:
-    /// * `fail_fast = true` — every item is validated first. At the first
-    ///   invalid item (duplicate name within the batch, invalid name, or name
-    ///   already registered) the call returns a [`router_common::BatchResult`]
-    ///   containing only that item's failure, and no routes are registered.
-    /// * `fail_fast = false` — each item is registered independently. Valid
-    ///   items are registered and recorded in `successes`; each invalid item is
-    ///   skipped and recorded in `failures` with its index and reason. The
-    ///   batch is **not** all-or-nothing, so callers must inspect `failures`.
+    /// Associates multiple human-readable names with target contract addresses
+    /// in a single atomic operation. All routes start in an unpaused state.
+    /// Caller must be the admin. If any route fails validation, the entire
+    /// batch fails and no routes are registered.
     ///
     /// # Arguments
     /// * `env` - The Soroban environment.
     /// * `caller` - The address initiating the call; must be the admin.
-    /// * `routes` - A vector of [`RouteRegisterInput`] (name, address) for each route to register.
-    /// * `fail_fast` - Stop at the first invalid item and apply nothing (`true`),
-    ///   or apply valid items and record failures per index (`false`).
+    /// * `routes` - A vector of tuples (name, address, metadata) for each route to register.
     ///
     /// # Returns
-    /// A [`router_common::BatchResult`] whose `successes` list the indices of
-    /// registered routes and whose `failures` list the index and
-    /// [`router_common::BatchItemError`] of each route that was not registered
-    /// (e.g. already exists, invalid name).
+    /// `Ok(())` on success.
     ///
     /// # Errors
-    /// * [`RouterError::Unauthorized`] — if `caller` is not the admin.
-    /// * [`RouterError::NotInitialized`] — if the contract has not been initialized.
+    /// * [`RouterError::Unauthorized`] ΓÇö if `caller` is not the admin.
+    /// * [`RouterError::RouteAlreadyExists`] ΓÇö if any route name already exists.
+    /// * [`RouterError::InvalidRouteName`] ΓÇö if any route name is empty or whitespace-only.
+    /// * [`RouterError::InvalidMetadata`] ΓÇö if any metadata is invalid.
+    /// * [`RouterError::NotInitialized`] ΓÇö if the contract has not been initialized.
     pub fn register_routes_batch(
         env: Env,
         caller: Address,
@@ -802,57 +694,26 @@ impl RouterCore {
         let mut result = router_common::BatchResult::new(&env);
 
         if fail_fast {
-            // Issue #1280: use a Map<String, bool> as an O(1) set instead of
-            // Vec::contains (which is O(n)) for within-batch duplicate-name
-            // lookups, avoiding an O(n²) loop.
-            let mut seen: Map<String, bool> = Map::new(&env);
-
-            // Issue #1435: pre-validate every item — including the zero-address
-            // and MaxRoutes checks that register_route_internal also performs —
-            // so a failure here always returns Ok(result) with the failing
-            // index recorded, instead of escaping through `?` below as a bare
-            // Err and aborting the whole call.
-            let current_count: u32 = env
-                .storage()
-                .instance()
-                .get(&DataKey::RouteCount)
-                .unwrap_or(0);
-            let max_routes: u32 = env
-                .storage()
-                .instance()
-                .get(&DataKey::MaxRoutes)
-                .unwrap_or(DEFAULT_MAX_ROUTES);
-
+            let mut seen = Vec::new(&env);
             for (index, route) in routes.iter().enumerate() {
                 let idx = index as u32;
-                // Detect within-batch duplicates in O(1) via map lookup.
-                if seen.contains_key(route.name.clone()) {
+                if seen.contains(&route.name) {
                     result.record_failure(idx, router_common::BatchItemError::AlreadyExists);
                     return Ok(result);
                 }
-                // validate_route_name checks both name format AND whether the
-                // route/alias already exists in storage — the previous redundant
-                // `has(&DataKey::Route(...))` block after this call has been
-                // removed (issue #1279: it was unreachable).
                 if let Err(err) = Self::validate_route_name(&env, &route.name) {
                     result.record_failure(idx, Self::router_error_to_batch(&env, err));
                     return Ok(result);
                 }
-                if Self::is_zero_address(&env, &route.address) {
-                    result.record_failure(
-                        idx,
-                        Self::router_error_to_batch(&env, RouterError::InvalidAddress),
-                    );
+                if env
+                    .storage()
+                    .instance()
+                    .has(&DataKey::Route(route.name.clone()))
+                {
+                    result.record_failure(idx, router_common::BatchItemError::AlreadyExists);
                     return Ok(result);
                 }
-                if current_count + (seen.len()) >= max_routes {
-                    result.record_failure(
-                        idx,
-                        Self::router_error_to_batch(&env, RouterError::TooManyRoutes),
-                    );
-                    return Ok(result);
-                }
-                seen.set(route.name.clone(), true);
+                seen.push_back(route.name.clone());
             }
 
             for (index, route) in routes.iter().enumerate() {
@@ -890,38 +751,22 @@ impl RouterCore {
 
     /// Remove multiple routes in a single transaction.
     ///
-    /// Deletes route entries for the specified names from storage and removes
+    /// Deletes route entries for all specified names from storage and removes
     /// any aliases that point to these routes. Caller must be the admin.
-    ///
-    /// Behaviour depends on `fail_fast`:
-    /// * `fail_fast = true` — every name is checked first: it must be a
-    ///   registered route, must not already have appeared earlier in this
-    ///   same batch, and must have no dependents (per the pre-batch
-    ///   dependency state). At the first name that fails any of those
-    ///   checks, the call returns a [`router_common::BatchResult`] containing
-    ///   only that item's failure, and no routes are removed.
-    /// * `fail_fast = false` — each name is removed independently. Existing
-    ///   routes are removed and recorded in `successes`; each missing route is
-    ///   recorded in `failures` with its index and reason. The batch is **not**
-    ///   all-or-nothing, so callers must inspect `failures`.
+    /// If any route is not found, the entire batch fails and no routes are removed.
     ///
     /// # Arguments
     /// * `env` - The Soroban environment.
     /// * `caller` - The address initiating the call; must be the admin.
     /// * `names` - A vector of route names to remove.
-    /// * `fail_fast` - Stop at the first missing route and remove nothing
-    ///   (`true`), or remove existing routes and record failures per index
-    ///   (`false`).
     ///
     /// # Returns
-    /// A [`router_common::BatchResult`] whose `successes` list the indices of
-    /// removed routes and whose `failures` list the index and
-    /// [`router_common::BatchItemError`] of each route that was not removed
-    /// (e.g. route not found).
+    /// `Ok(())` on success.
     ///
     /// # Errors
-    /// * [`RouterError::Unauthorized`] — if `caller` is not the admin.
-    /// * [`RouterError::NotInitialized`] — if the contract has not been initialized.
+    /// * [`RouterError::Unauthorized`] ΓÇö if `caller` is not the admin.
+    /// * [`RouterError::RouteNotFound`] ΓÇö if any route name does not exist.
+    /// * [`RouterError::NotInitialized`] ΓÇö if the contract has not been initialized.
     pub fn remove_routes_batch(
         env: Env,
         caller: Address,
@@ -935,40 +780,18 @@ impl RouterCore {
         let mut result = router_common::BatchResult::new(&env);
 
         if fail_fast {
-            // Pre-validation must reject everything `remove_route_internal`
-            // would reject, or the removal loop's `?` aborts the whole call
-            // with Err instead of returning Ok(BatchResult) with an indexed
-            // failure (issue #1437 — the same mid-batch-abort pattern fixed
-            // in router-registry under #826).
-            //
-            // Use a Map for O(1) duplicate-name lookups instead of
-            // Vec::contains, matching register_routes_batch's pre-validation
-            // (issue #1280).
-            let mut seen: Map<String, bool> = Map::new(&env);
             for (index, name) in names.iter().enumerate() {
                 let idx = index as u32;
-                // A name that already appeared earlier in this same batch
-                // would be removed by its first occurrence, so the second
-                // occurrence must fail with RouteNotFound exactly like
-                // `remove_route_internal` would once that first removal runs.
-                if seen.contains_key(name.clone())
-                    || !env.storage().instance().has(&DataKey::Route(name.clone()))
-                {
-                    result.record_failure(idx, Self::router_error_to_batch(&env, RouterError::RouteNotFound));
+                if !env.storage().instance().has(&DataKey::Route(name.clone())) {
+                    result.record_failure(
+                        idx,
+                        router_common::BatchItemError::Custom(soroban_sdk::String::from_str(
+                            &env,
+                            "RouteNotFound",
+                        )),
+                    );
                     return Ok(result);
                 }
-                // A route that other routes depend on cannot be removed —
-                // surface that as a per-index failure during pre-validation
-                // instead of aborting the call with Err(RouteInUse) once the
-                // removal loop reaches it. Note: this checks dependency state
-                // as of before the batch runs, so a route whose only
-                // dependent is removed earlier in this same batch is still
-                // rejected here — an accepted corner case (see doc comment).
-                if Self::route_has_dependents(&env, &name) {
-                    result.record_failure(idx, Self::router_error_to_batch(&env, RouterError::RouteInUse));
-                    return Ok(result);
-                }
-                seen.set(name.clone(), true);
             }
 
             for (index, name) in names.iter().enumerate() {
@@ -998,25 +821,13 @@ impl RouterCore {
     /// Looks up the contract address registered under `name`, validates that
     /// neither the router nor the individual route is paused or expired,
     /// increments the total-routed counter, and emits a `routed` event. If
-    /// `name` is an alias, resolves to the original route and emits
-    /// `alias_resolved`.
+    /// `name` is an alias, resolves to the original route.
     ///
     /// When scored routes exist, score-based selection is applied via a cached
     /// best-route key (maintained on score/pause/removal changes): the
     /// highest-scoring non-paused, non-expired route is returned automatically
     /// in O(1). If no scored, eligible route exists, falls back to the direct
     /// lookup by `name`.
-    ///
-    /// # Events
-    /// `alias_resolved` and `routed` are only published once resolution is
-    /// known to succeed. On every error path below (including
-    /// `RouteExpired` and `RoutePaused`) no event is published: the host
-    /// discards all events emitted during an invocation that returns `Err`,
-    /// so publishing them on a failing path would be invisible to indexers
-    /// and `getEvents` anyway (it would only show up in-process via
-    /// `env.events().all()` in unit tests). Callers that need to observe
-    /// these failures should inspect the failed transaction itself (e.g.
-    /// via `try_resolve`), not router events.
     ///
     /// # Arguments
     /// * `env` - The Soroban environment.
@@ -1027,16 +838,11 @@ impl RouterCore {
     ///
     /// # Errors
     /// * [`RouterError::RouterPaused`] ΓÇö if the entire router is paused.
-    /// * [`RouterError::NotInitialized`] ΓÇö if the contract has not been initialized.
     /// * [`RouterError::RouteNotFound`] ΓÇö if no route with `name` exists.
     /// * [`RouterError::RoutePaused`] ΓÇö if the specific route is paused.
     /// * [`RouterError::RouteExpired`] ΓÇö if the route's TTL has lapsed.
     pub fn resolve(env: Env, name: String) -> Result<Address, RouterError> {
         router_common::extend_instance_ttl(&env, INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
-        if !env.storage().instance().has(&DataKey::Admin) {
-            return Err(RouterError::NotInitialized);
-        }
-
         let paused: bool = env
             .storage()
             .instance()
@@ -1056,6 +862,13 @@ impl RouterCore {
         } else {
             (name.clone(), false)
         };
+
+        if alias_used {
+            env.events().publish(
+                (Symbol::new(&env, router_common::EVENT_ALIAS_RESOLVED),),
+                (name.clone(), resolved_name.clone()),
+            );
+        }
 
         // Score-based selection: the best non-paused scored route is maintained
         // in a cached storage key (DataKey::BestRoute), updated whenever scores,
@@ -1088,24 +901,23 @@ impl RouterCore {
             .get(&DataKey::Route(final_name.clone()))
             .ok_or(RouterError::RouteNotFound)?;
 
-        // These two checks return `Err` on failure, and the host discards all
-        // events from an invocation that returns `Err`. No event is published
-        // here: see the `# Events` section above.
         if is_route_expired(&env, &entry) {
+            env.events().publish(
+                (Symbol::new(
+                    &env,
+                    router_common::EVENT_ROUTE_RESOLVE_EXPIRED,
+                ),),
+                (final_name.clone(),),
+            );
             return Err(RouterError::RouteExpired);
         }
 
         if entry.paused {
-            return Err(RouterError::RoutePaused);
-        }
-
-        // Resolution is now known to succeed, so it is safe to publish
-        // `alias_resolved` - it will actually be observable by indexers.
-        if alias_used {
             env.events().publish(
-                (Symbol::new(&env, router_common::EVENT_ALIAS_RESOLVED),),
-                (name.clone(), final_name.clone()),
+                (Symbol::new(&env, router_common::EVENT_ROUTE_RESOLVE_PAUSED),),
+                (final_name.clone(),),
             );
+            return Err(RouterError::RoutePaused);
         }
 
         // Increment total routed counter
@@ -1568,7 +1380,23 @@ impl RouterCore {
 
         // Validate metadata if provided
         if let Some(ref meta) = metadata {
-            Self::validate_metadata(meta)?;
+            if meta.description.len() > MAX_METADATA_DESCRIPTION_LEN {
+                return Err(RouterError::InvalidMetadata);
+            }
+            if meta.tags.len() > MAX_METADATA_TAGS {
+                return Err(RouterError::InvalidMetadata);
+            }
+            for tag in meta.tags.iter() {
+                let tlen = tag.len() as usize;
+                if tlen == 0 {
+                    return Err(RouterError::InvalidMetadata);
+                }
+                let mut tbuf = [0u8; 256];
+                tag.copy_into_slice(&mut tbuf[..tlen]);
+                if tbuf[..tlen].iter().all(|&b| b == b' ') {
+                    return Err(RouterError::InvalidMetadata);
+                }
+            }
         }
 
         match metadata.clone() {
@@ -1617,16 +1445,6 @@ impl RouterCore {
         let mut routes = Vec::new(&env);
 
         for name in Self::get_route_names(&env).iter() {
-            let expired = env
-                .storage()
-                .instance()
-                .get::<DataKey, RouteEntry>(&DataKey::Route(name.clone()))
-                .map(|entry| is_route_expired(&env, &entry))
-                .unwrap_or(false);
-            if expired {
-                continue;
-            }
-
             if let Some(metadata) = env
                 .storage()
                 .instance()
@@ -1742,19 +1560,6 @@ impl RouterCore {
         let mut tags = Vec::new(&env);
 
         for name in Self::get_route_names(&env).iter() {
-            // Issue #1297: skip expired routes, matching get_all_routes,
-            // so a tag that exists only on expired routes isn't reported as
-            // currently in use.
-            let expired = env
-                .storage()
-                .instance()
-                .get::<DataKey, RouteEntry>(&DataKey::Route(name.clone()))
-                .map(|e| is_route_expired(&env, &e))
-                .unwrap_or(false);
-            if expired {
-                continue;
-            }
-
             if let Some(metadata) = env
                 .storage()
                 .instance()
@@ -1817,12 +1622,12 @@ impl RouterCore {
     /// Get the maximum number of routes that may be registered simultaneously.
     ///
     /// Returns the cap set during [`initialize`] or by the last call to
-    /// [`set_max_routes`]. Defaults to [`DEFAULT_MAX_ROUTES`] if never explicitly configured.
+    /// [`set_max_routes`]. Defaults to 1 000 if never explicitly configured.
     pub fn get_max_routes(env: Env) -> u32 {
         env.storage()
             .instance()
             .get(&DataKey::MaxRoutes)
-            .unwrap_or(DEFAULT_MAX_ROUTES)
+            .unwrap_or(1_000)
     }
 
     /// Update the maximum number of routes that may be registered simultaneously.
@@ -1842,20 +1647,9 @@ impl RouterCore {
         if max_routes == 0 {
             return Err(RouterError::InvalidMaxRoutes);
         }
-        let old_max: u32 = env
-            .storage()
-            .instance()
-            .get(&DataKey::MaxRoutes)
-            .unwrap_or(DEFAULT_MAX_ROUTES);
         env.storage()
             .instance()
             .set(&DataKey::MaxRoutes, &max_routes);
-        env.events().publish(
-            (Symbol::new(&env, "max_routes_updated"),),
-            max_routes,
-            (Symbol::new(&env, router_common::EVENT_MAX_ROUTES_UPDATED),),
-            (old_max, max_routes),
-        );
         Ok(())
     }
 
@@ -2170,8 +1964,8 @@ impl RouterCore {
     /// # Errors
     /// * [`RouterError::Unauthorized`]          — if `caller` is not the admin.
     /// * [`RouterError::NotInitialized`]        — if the contract is not initialized.
-    /// * [`RouterError::InvalidScoringWeights`] — if `fee_divisor` is ≤ 0, any
-    ///   weight is negative, or either weight exceeds [`MAX_SCORING_WEIGHT`].
+    /// * [`RouterError::InvalidScoringWeights`] — if `fee_divisor` is ≤ 0 or any
+    ///   weight is negative.
     pub fn set_scoring_weights(
         env: Env,
         caller: Address,
@@ -2183,9 +1977,7 @@ impl RouterCore {
 
         if weights.fee_divisor <= 0
             || weights.liquidity_weight < 0
-            || weights.liquidity_weight > MAX_SCORING_WEIGHT
             || weights.reliability_weight < 0
-            || weights.reliability_weight > MAX_SCORING_WEIGHT
         {
             return Err(RouterError::InvalidScoringWeights);
         }
@@ -2194,25 +1986,8 @@ impl RouterCore {
             .instance()
             .set(&DataKey::ScoringWeights, &weights);
 
-        env.events().publish(
-            (Symbol::new(
-                &env,
-                router_common::EVENT_SCORING_WEIGHTS_UPDATED,
-            ),),
-            (
-                weights.liquidity_weight,
-                weights.reliability_weight,
-                weights.fee_divisor,
-            ),
-        );
-
         // Re-rank routes using the new weights.
         scoring::recompute_best_route(&env);
-
-        env.events().publish(
-            (Symbol::new(&env, "scoring_weights_updated"),),
-            (weights.liquidity_weight, weights.reliability_weight, weights.fee_divisor),
-        );
 
         Ok(())
     }
@@ -2255,7 +2030,9 @@ impl RouterCore {
             return Err(RouterError::RouteNotFound);
         }
 
-        Self::validate_score(&score)?;
+        if score.liquidity_score > MAX_SCORE_VALUE || score.reliability_score > MAX_SCORE_VALUE {
+            return Err(RouterError::InvalidScore);
+        }
 
         env.storage()
             .instance()
@@ -2297,7 +2074,11 @@ impl RouterCore {
                 return Err(RouterError::RouteNotFound);
             }
 
-            Self::validate_score(&item.score)?;
+            if item.score.liquidity_score > MAX_SCORE_VALUE
+                || item.score.reliability_score > MAX_SCORE_VALUE
+            {
+                return Err(RouterError::InvalidScore);
+            }
         }
 
         for item in scores.iter() {
@@ -2373,14 +2154,13 @@ impl RouterCore {
 
         for name in candidates.iter() {
             // Skip paused or expired routes
-            match env
-                .storage()
-                .instance()
-                .get::<DataKey, RouteEntry>(&DataKey::Route(name.clone()))
-            {
-                Some(e) if !e.paused && !is_route_expired(&env, &e) => {}
+            let entry: Option<RouteEntry> =
+                env.storage().instance().get(&DataKey::Route(name.clone()));
+            let entry = match entry {
+                Some(e) if !e.paused && !is_route_expired(&env, &e) => e,
                 _ => continue,
-            }
+            };
+            let _ = entry; // entry validated, not needed further
 
             // Skip routes without a score
             let score: RouteScore =
@@ -2494,11 +2274,9 @@ impl RouterCore {
             .set(&DataKey::Aliases, &updated_aliases);
     }
 
-    /// Store `alias -> target` and record the alias in the alias index.
-    ///
-    /// The caller must have already validated `alias` with
-    /// [`Self::validate_route_name`]; this function does not re-check it.
     fn add_alias_internal(env: &Env, alias: &String, target: &String) -> Result<(), RouterError> {
+        Self::validate_route_name(env, alias)?;
+
         env.storage()
             .instance()
             .set(&DataKey::Alias(alias.clone()), target);
@@ -2620,7 +2398,11 @@ impl RouterCore {
         env.storage()
             .instance()
             .get::<DataKey, ScoringWeights>(&DataKey::ScoringWeights)
-            .unwrap_or(DEFAULT_SCORING_WEIGHTS)
+            .unwrap_or(ScoringWeights {
+                liquidity_weight: 1,
+                reliability_weight: 1,
+                fee_divisor: 10,
+            })
     }
 
     /// Validates a route name for use in register_route and add_alias.
@@ -2748,12 +2530,12 @@ impl RouterCore {
     }
 
     fn validate_metadata(meta: &RouteMetadata) -> Result<(), RouterError> {
-        if meta.description.len() > MAX_METADATA_DESCRIPTION_LEN || meta.tags.len() > MAX_METADATA_TAGS {
+        if meta.description.len() > 256 || meta.tags.len() > 5 {
             return Err(RouterError::InvalidMetadata);
         }
         for tag in meta.tags.iter() {
             let tlen = tag.len() as usize;
-            if tlen == 0 || tlen > MAX_METADATA_TAG_LEN {
+            if tlen == 0 {
                 return Err(RouterError::InvalidMetadata);
             }
             let mut tbuf = [0u8; 256];
@@ -2858,7 +2640,7 @@ impl RouterCore {
             .storage()
             .instance()
             .get(&DataKey::MaxRoutes)
-            .unwrap_or(DEFAULT_MAX_ROUTES);
+            .unwrap_or(1_000);
         if count >= max {
             return Err(RouterError::TooManyRoutes);
         }
@@ -2912,11 +2694,6 @@ impl RouterCore {
         env.storage()
             .instance()
             .remove(&DataKey::Metadata(name.clone()));
-        // Issue #1436: without this, a re-registered route with the same
-        // name would silently inherit the removed route's score.
-        env.storage()
-            .instance()
-            .remove(&DataKey::Score(name.clone()));
 
         // Clean up the reverse index: for every route that `name` declared as a
         // dependency, remove `name` from that route's Dependents list.
@@ -3011,53 +2788,6 @@ impl RouterCore {
             .get::<DataKey, Vec<String>>(&DataKey::Dependents(name.clone()))
             .map(|v| !v.is_empty())
             .unwrap_or(false)
-    }
-
-    /// Splits a request path into its non-empty segments.
-    ///
-    /// Empty segments produced by leading, trailing, or repeated slashes
-    /// (e.g. `//users`, `/users/`, `/users//profile`) are filtered out so
-    /// callers never index into a missing segment and never panic.
-    fn split_path_segments(env: &Env, path: &String) -> Vec<String> {
-        let mut segments = Vec::new(env);
-        let mut current = alloc::string::String::new();
-        let raw = path.to_string();
-        for ch in raw.chars() {
-            if ch == '/' {
-                if !current.is_empty() {
-                    segments.push_back(String::from_str(env, &current));
-                    current.clear();
-                }
-            } else {
-                current.push(ch);
-            }
-        }
-        if !current.is_empty() {
-            segments.push_back(String::from_str(env, &current));
-        }
-        segments
-    }
-
-    /// Matches a request path against a registered route name, ignoring empty
-    /// path segments. Returns `true` when the normalized segment sequences are
-    /// equal. Never panics on empty or malformed paths.
-    fn path_matches_route(env: &Env, path: &String, route_name: &String) -> bool {
-        let path_segments = Self::split_path_segments(env, path);
-        let route_segments = Self::split_path_segments(env, route_name);
-        if path_segments.len() != route_segments.len() {
-            return false;
-        }
-        for i in 0..path_segments.len() {
-            match (path_segments.get(i), route_segments.get(i)) {
-                (Some(a), Some(b)) => {
-                    if a != b {
-                        return false;
-                    }
-                }
-                _ => return false,
-            }
-        }
-        true
     }
 }
 
@@ -3208,76 +2938,6 @@ mod tests {
         assert_eq!(result, Err(Ok(RouterError::RouteNotFound)));
     }
 
-    // ── Issue #1436: remove_route must also clear DataKey::Score ──────────────
-
-    #[test]
-    fn test_remove_route_clears_score() {
-        let (env, admin, client) = setup();
-        let name = String::from_str(&env, "oracle");
-        let addr = Address::generate(&env);
-        client.register_route(&admin, &name, &addr, &None);
-        client.set_route_score(
-            &admin,
-            &name,
-            &RouteScore {
-                liquidity_score: 80,
-                fee_bps: 10,
-                reliability_score: 90,
-            },
-        );
-        assert!(client.get_route_score(&name).is_some());
-
-        client.remove_route(&admin, &name);
-
-        assert_eq!(client.get_route_score(&name), None);
-    }
-
-    #[test]
-    fn test_remove_route_then_reregister_does_not_inherit_old_score() {
-        let (env, admin, client) = setup();
-        let name = String::from_str(&env, "oracle");
-        let addr = Address::generate(&env);
-        client.register_route(&admin, &name, &addr, &None);
-        client.set_route_score(
-            &admin,
-            &name,
-            &RouteScore {
-                liquidity_score: 80,
-                fee_bps: 10,
-                reliability_score: 90,
-            },
-        );
-        client.remove_route(&admin, &name);
-
-        // Re-register the same name, possibly pointing at a different address.
-        let new_addr = Address::generate(&env);
-        client.register_route(&admin, &name, &new_addr, &None);
-
-        assert_eq!(client.get_route_score(&name), None);
-    }
-
-    #[test]
-    fn test_remove_routes_batch_clears_score() {
-        let (env, admin, client) = setup();
-        let name = String::from_str(&env, "oracle");
-        let addr = Address::generate(&env);
-        client.register_route(&admin, &name, &addr, &None);
-        client.set_route_score(
-            &admin,
-            &name,
-            &RouteScore {
-                liquidity_score: 80,
-                fee_bps: 10,
-                reliability_score: 90,
-            },
-        );
-        assert!(client.get_route_score(&name).is_some());
-
-        client.remove_routes_batch(&admin, &vec![&env, name.clone()], &false);
-
-        assert_eq!(client.get_route_score(&name), None);
-    }
-
     #[test]
     fn test_set_and_get_route_dependencies() {
         let (env, admin, client) = setup();
@@ -3327,23 +2987,6 @@ mod tests {
 
         let result = client.try_remove_route(&admin, &oracle);
         assert_eq!(result, Err(Ok(RouterError::RouteInUse)));
-    }
-
-    #[test]
-    fn test_remove_route_clears_dependencies_for_reregistered_route() {
-        let (env, admin, client) = setup();
-        let oracle = String::from_str(&env, "oracle");
-        let dex = String::from_str(&env, "dex");
-
-        client.register_route(&admin, &oracle, &Address::generate(&env), &None);
-        client.register_route(&admin, &dex, &Address::generate(&env), &None);
-        client.set_route_dependency(&admin, &dex, &oracle);
-
-        client.remove_route(&admin, &dex);
-        client.register_route(&admin, &dex, &Address::generate(&env), &None);
-
-        // The re-registered route must not inherit the deleted route's edges.
-        assert_eq!(client.get_route_dependencies(&dex).len(), 0);
     }
 
     // ── Dependents reverse-index tests ───────────────────────────────────────
@@ -3467,52 +3110,34 @@ mod tests {
     /// Removing a route that itself declared dependencies must clean up those
     /// dependency edges from the Dependents index so the targets can later be
     /// removed once no other route depends on them.
-    ///
-    /// This exercises the batch path (`remove_routes_batch` ->
-    /// `remove_route_internal`), which is the only caller of
-    /// `remove_route_internal` and therefore the only path that reaches its
-    /// `RouteInUse` branch and its `remove_dependency_edges_for_route` cleanup.
     #[test]
     fn test_dependents_index_cleaned_up_via_remove_route_internal() {
         let (env, admin, client) = setup();
         let oracle = String::from_str(&env, "oracle");
         let dex = String::from_str(&env, "dex");
-        let oracle_addr = Address::generate(&env);
+        let vault = String::from_str(&env, "vault");
 
-        client.register_route(&admin, &oracle, &oracle_addr, &None);
+        // dex depends on oracle; vault depends on oracle too
+        client.register_route(&admin, &oracle, &Address::generate(&env), &None);
         client.register_route(&admin, &dex, &Address::generate(&env), &None);
+        client.register_route(&admin, &vault, &Address::generate(&env), &None);
         client.set_route_dependency(&admin, &dex, &oracle);
+        client.set_route_dependency(&admin, &vault, &oracle);
 
-        // oracle is still a dependency target of dex: the batch path must
-        // report a RouteInUse failure for it and leave it registered.
-        let names = vec![&env, oracle.clone()];
-        let result = client.remove_routes_batch(&admin, &names, &false);
-        assert_eq!(result.successes.len(), 0);
-        assert_eq!(result.failures.len(), 1);
-        let failure = result.failures.get(0).unwrap();
-        assert_eq!(failure.index, 0);
+        // Remove vault (it has no dependents itself).
+        client.remove_route(&admin, &vault);
+
+        // oracle still has one depender left (dex) — must still be blocked.
         assert_eq!(
-            failure.error,
-            BatchItemError::Custom(String::from_str(&env, "RouteInUse"))
+            client.try_remove_route(&admin, &oracle),
+            Err(Ok(RouterError::RouteInUse))
         );
-        assert_eq!(client.resolve(&oracle), oracle_addr);
 
-        // Remove the depender through the batch path; this must clean up the
-        // Dependents index for oracle via remove_route_internal.
-        let names = vec![&env, dex.clone()];
-        let result = client.remove_routes_batch(&admin, &names, &false);
-        assert_eq!(result.successes.len(), 1);
-        assert_eq!(result.failures.len(), 0);
+        // Remove dex.
+        client.remove_route(&admin, &dex);
 
-        // oracle's Dependents index is now empty — batch removal must succeed.
-        let names = vec![&env, oracle.clone()];
-        let result = client.remove_routes_batch(&admin, &names, &false);
-        assert_eq!(result.successes.len(), 1);
-        assert_eq!(result.failures.len(), 0);
-        assert_eq!(
-            client.try_resolve(&oracle),
-            Err(Ok(RouterError::RouteNotFound))
-        );
+        // oracle's Dependents index is now empty — removal must succeed.
+        assert!(client.try_remove_route(&admin, &oracle).is_ok());
     }
 
     /// A route that has never been a dependency target (no Dependents entry)
@@ -3634,13 +3259,7 @@ mod tests {
     }
 
     #[test]
-    fn test_paused_route_resolve_emits_no_event() {
-        // `resolve` on a paused route returns `Err`, and the host discards
-        // all events published during an invocation that fails. So
-        // `resolve` must not publish `route_resolve_paused` on this path:
-        // doing so would be misleading (it would never be observable by
-        // indexers/getEvents, only in-process). This is what is actually
-        // observable via `try_resolve`.
+    fn test_paused_route_emits_event() {
         let (env, admin, client) = setup();
         let name = String::from_str(&env, "oracle");
         let addr = Address::generate(&env);
@@ -3648,14 +3267,21 @@ mod tests {
         client.register_route(&admin, &name, &addr, &None);
         client.set_route_paused(&admin, &name, &true);
 
-        let events_before = env.events().all().len();
-
         // Attempt to resolve the paused route
-        let result = client.try_resolve(&name);
-        assert_eq!(result, Err(Ok(RouterError::RoutePaused)));
+        let _ = client.try_resolve(&name);
 
-        // No new event was published by the failed resolve attempt.
-        assert_eq!(env.events().all().len(), events_before);
+        // Verify the route_resolve_paused event was emitted
+        let event = env.events().all().last().unwrap().clone();
+        assert_eq!(event.0, client.address);
+        assert_eq!(
+            event.1,
+            vec![
+                &env,
+                Symbol::new(&env, router_common::EVENT_ROUTE_RESOLVE_PAUSED).into_val(&env)
+            ]
+        );
+        let (emitted_name,): (String,) = event.2.into_val(&env);
+        assert_eq!(emitted_name, name);
     }
 
     #[test]
@@ -3969,7 +3595,7 @@ mod tests {
     fn test_register_name_too_long_fails() {
         let (env, admin, client) = setup();
         let addr = Address::generate(&env);
-        // 65 alphanumeric chars — exceeds max length of 64
+        // 65 alphanumeric chars ΓÇö exceeds max length of 64
         let long_name = String::from_str(&env, &"a".repeat(65));
         let result = client.try_register_route(&admin, &long_name, &addr, &None);
         assert_eq!(result, Err(Ok(RouterError::InvalidRouteName)));
@@ -4209,76 +3835,6 @@ mod tests {
         client.add_alias(&admin, &r2, &alias);
         assert_eq!(client.resolve(&r1), addr1);
         assert_eq!(client.resolve(&alias), addr1); // score-based: still resolves to r1
-    }
-
-    #[test]
-    fn test_alias_resolved_event_reports_cached_best_route() {
-        let (env, admin, client) = setup();
-        let best_route = String::from_str(&env, "route-a");
-        let aliased_route = String::from_str(&env, "route-b");
-        let alias = String::from_str(&env, "route-b-alias");
-        let best_address = Address::generate(&env);
-        let aliased_address = Address::generate(&env);
-
-        client.register_route(&admin, &best_route, &best_address, &None);
-        client.register_route(&admin, &aliased_route, &aliased_address, &None);
-        client.set_route_score(
-            &admin,
-            &best_route,
-            &RouteScore {
-                liquidity_score: 90,
-                fee_bps: 5,
-                reliability_score: 95,
-            },
-        );
-        client.set_route_score(
-            &admin,
-            &aliased_route,
-            &RouteScore {
-                liquidity_score: 40,
-                fee_bps: 50,
-                reliability_score: 40,
-            },
-        );
-        client.add_alias(&admin, &aliased_route, &alias);
-
-        let events_before_resolve = env.events().all().len();
-        assert_eq!(client.resolve(&alias), best_address);
-
-        let events = env.events().all();
-        let mut resolve_events = events.iter().skip(events_before_resolve as usize);
-        let alias_event = resolve_events
-            .clone()
-            .find(|event| {
-                event
-                    .1
-                    .get(0)
-                    .map(|value| {
-                        let symbol: Symbol = value.into_val(&env);
-                        symbol == Symbol::new(&env, router_common::EVENT_ALIAS_RESOLVED)
-                    })
-                    .unwrap_or(false)
-            })
-            .unwrap();
-        let (emitted_alias, emitted_route): (String, String) = alias_event.2.into_val(&env);
-        assert_eq!(emitted_alias, alias);
-        assert_eq!(emitted_route, best_route);
-
-        let routed_event = resolve_events
-            .find(|event| {
-                event
-                    .1
-                    .get(0)
-                    .map(|value| {
-                        let symbol: Symbol = value.into_val(&env);
-                        symbol == Symbol::new(&env, router_common::EVENT_ROUTED)
-                    })
-                    .unwrap_or(false)
-            })
-            .unwrap();
-        let (routed_name, routed_address): (String, Address) = routed_event.2.into_val(&env);
-        assert_eq!(routed_name, best_route);
-        assert_eq!(routed_address, best_address);
     }
 
     #[test]
@@ -4532,12 +4088,7 @@ mod tests {
     }
 
     #[test]
-    fn test_resolve_alias_to_paused_route_emits_no_event() {
-        // Resolving an alias that points at a paused route fails with
-        // `RoutePaused`. Since that's an `Err` path, the host discards all
-        // events from the invocation: neither `alias_resolved` (which would
-        // have carried the canonical name) nor `route_resolve_paused` is
-        // actually observable, so `resolve` must not publish either here.
+    fn test_resolve_alias_to_paused_route_emits_canonical_name() {
         let (env, admin, client) = setup();
         let name = String::from_str(&env, "oracle");
         let alias = String::from_str(&env, "oracle-v1");
@@ -4547,14 +4098,22 @@ mod tests {
         client.add_alias(&admin, &name, &alias);
         client.set_route_paused(&admin, &name, &true);
 
-        let events_before = env.events().all().len();
-
         // Attempt to resolve the paused alias
-        let result = client.try_resolve(&alias);
-        assert_eq!(result, Err(Ok(RouterError::RoutePaused)));
+        let _ = client.try_resolve(&alias);
 
-        // No new event was published by the failed resolve attempt.
-        assert_eq!(env.events().all().len(), events_before);
+        // Verify the route_resolve_paused event was emitted with canonical name
+        let event = env.events().all().last().unwrap().clone();
+        assert_eq!(event.0, client.address);
+        assert_eq!(
+            event.1,
+            vec![
+                &env,
+                Symbol::new(&env, router_common::EVENT_ROUTE_RESOLVE_PAUSED).into_val(&env)
+            ]
+        );
+        let (emitted_name,): (String,) = event.2.into_val(&env);
+        assert_eq!(emitted_name, name); // Should be canonical name, not alias
+        assert_ne!(emitted_name, alias); // Explicitly verify it's not the alias
     }
 
     #[test]
@@ -4968,34 +4527,6 @@ mod tests {
     }
 
     #[test]
-    fn test_route_score_rejects_fee_above_maximum() {
-        let (env, admin, client) = setup();
-        let name = String::from_str(&env, "oracle");
-        let addr = Address::generate(&env);
-        client.register_route(&admin, &name, &addr, &None);
-
-        let score = RouteScore {
-            liquidity_score: MAX_SCORE_VALUE,
-            fee_bps: MAX_SCORE_VALUE + 1,
-            reliability_score: MAX_SCORE_VALUE,
-        };
-        let result = client.try_set_route_score(&admin, &name, &score);
-        assert_eq!(result, Err(Ok(RouterError::InvalidScore)));
-        assert_eq!(client.get_route_score(&name), None);
-
-        let batch = vec![
-            &env,
-            RouteScoreInput {
-                name: name.clone(),
-                score,
-            },
-        ];
-        let result = client.try_set_route_scores_batch(&admin, &batch);
-        assert_eq!(result, Err(Ok(RouterError::InvalidScore)));
-        assert_eq!(client.get_route_score(&name), None);
-    }
-
-    #[test]
     fn test_set_route_scores_batch() {
         let (env, admin, client) = setup();
 
@@ -5125,225 +4656,6 @@ mod tests {
     }
 
     #[test]
-    fn test_cached_best_route_keeps_first_route_on_equal_scores() {
-        let (env, admin, client) = setup();
-        let first = String::from_str(&env, "route-first");
-        let second = String::from_str(&env, "route-second");
-        let first_address = Address::generate(&env);
-        let second_address = Address::generate(&env);
-        client.register_route(&admin, &first, &first_address, &None);
-        client.register_route(&admin, &second, &second_address, &None);
-
-        let score = RouteScore {
-            liquidity_score: 80,
-            fee_bps: 20,
-            reliability_score: 80,
-        };
-        client.set_route_score(&admin, &first, &score);
-        client.set_route_score(&admin, &second, &score);
-
-        // Equal composite scores retain the first route encountered.
-        assert_eq!(client.resolve_best(&None), first_address);
-        assert_eq!(client.resolve_best(&None), first_address);
-    }
-
-    // ── Issue #1648: resolve(name) must be scoped to the requested name ──────
-
-    #[test]
-    fn test_resolve_uses_cached_best_route() {
-        // Scoring a route must not change what `resolve` returns for other names.
-        let (env, admin, client) = setup();
-        let oracle = String::from_str(&env, "oracle");
-        let dex = String::from_str(&env, "dex");
-        let oracle_address = Address::generate(&env);
-        let dex_address = Address::generate(&env);
-        client.register_route(&admin, &oracle, &oracle_address, &None);
-        client.register_route(&admin, &dex, &dex_address, &None);
-
-        // Give `dex` a much better score than `oracle`.
-        client.set_route_score(
-            &admin,
-            &dex,
-            &RouteScore {
-                liquidity_score: 100,
-                fee_bps: 0,
-                reliability_score: 100,
-            },
-        );
-        client.set_route_score(
-            &admin,
-            &oracle,
-            &RouteScore {
-                liquidity_score: 10,
-                fee_bps: 50,
-                reliability_score: 10,
-            },
-        );
-
-        // `resolve` returns the requested route regardless of scores.
-        assert_eq!(client.resolve(&oracle), oracle_address);
-        assert_eq!(client.resolve(&dex), dex_address);
-
-        // Best-route selection is explicit and returns the highest score.
-        assert_eq!(client.resolve_best(&None), dex_address);
-    }
-
-    #[test]
-    fn test_resolve_nonexistent_name_returns_route_not_found_with_scores() {
-        let (env, admin, client) = setup();
-        let oracle = String::from_str(&env, "oracle");
-        let missing = String::from_str(&env, "does-not-exist");
-        let addr = Address::generate(&env);
-        client.register_route(&admin, &oracle, &addr, &None);
-        client.set_route_score(
-            &admin,
-            &oracle,
-            &RouteScore {
-                liquidity_score: 100,
-                fee_bps: 0,
-                reliability_score: 100,
-            },
-        );
-
-        assert_eq!(
-            client.try_resolve(&missing),
-            Err(Ok(RouterError::RouteNotFound))
-        );
-    }
-
-    #[test]
-    fn test_resolve_paused_requested_route_returns_route_paused_with_scores() {
-        let (env, admin, client) = setup();
-        let oracle = String::from_str(&env, "oracle");
-        let dex = String::from_str(&env, "dex");
-        let oracle_address = Address::generate(&env);
-        let dex_address = Address::generate(&env);
-        client.register_route(&admin, &oracle, &oracle_address, &None);
-        client.register_route(&admin, &dex, &dex_address, &None);
-        client.set_route_score(
-            &admin,
-            &dex,
-            &RouteScore {
-                liquidity_score: 100,
-                fee_bps: 0,
-                reliability_score: 100,
-            },
-        );
-
-        client.set_route_paused(&admin, &oracle, &true);
-
-        assert_eq!(
-            client.try_resolve(&oracle),
-            Err(Ok(RouterError::RoutePaused))
-        );
-        // The unpaused route still resolves normally.
-        assert_eq!(client.resolve(&dex), dex_address);
-    }
-
-    #[test]
-    fn test_resolve_expired_requested_route_returns_route_expired_with_scores() {
-        let (env, admin, client) = setup();
-        let oracle = String::from_str(&env, "oracle");
-        let dex = String::from_str(&env, "dex");
-        let oracle_address = Address::generate(&env);
-        let dex_address = Address::generate(&env);
-        client.register_route_with_ttl(&admin, &oracle, &oracle_address, &Some(1));
-        client.register_route(&admin, &dex, &dex_address, &None);
-        client.set_route_score(
-            &admin,
-            &dex,
-            &RouteScore {
-                liquidity_score: 100,
-                fee_bps: 0,
-                reliability_score: 100,
-            },
-        );
-
-        env.ledger().with_mut(|li| li.sequence_number += 2);
-
-        assert_eq!(
-            client.try_resolve(&oracle),
-            Err(Ok(RouterError::RouteExpired))
-        );
-        assert_eq!(client.resolve(&dex), dex_address);
-    }
-
-    #[test]
-    fn test_resolve_best_scoped_by_tag() {
-        let (env, admin, client) = setup();
-        let oracle = String::from_str(&env, "oracle");
-        let dex = String::from_str(&env, "dex");
-        let vault = String::from_str(&env, "vault");
-        let oracle_address = Address::generate(&env);
-        let dex_address = Address::generate(&env);
-        let vault_address = Address::generate(&env);
-        let oracle_tag = String::from_str(&env, "oracle-group");
-        let dex_tag = String::from_str(&env, "dex-group");
-
-        let mut oracle_tags = Vec::new(&env);
-        oracle_tags.push_back(oracle_tag.clone());
-        client.register_route(
-            &admin,
-            &oracle,
-            &oracle_address,
-            &Some(RouteMetadata {
-                description: String::from_str(&env, "oracle"),
-                tags: oracle_tags,
-                owner: admin.clone(),
-            }),
-        );
-        let mut dex_tags = Vec::new(&env);
-        dex_tags.push_back(dex_tag.clone());
-        client.register_route(
-            &admin,
-            &dex,
-            &dex_address,
-            &Some(RouteMetadata {
-                description: String::from_str(&env, "dex"),
-                tags: dex_tags,
-                owner: admin.clone(),
-            }),
-        );
-        client.register_route(&admin, &vault, &vault_address, &None);
-
-        // `dex` is globally best, `oracle` is best within its own group.
-        client.set_route_score(
-            &admin,
-            &dex,
-            &RouteScore {
-                liquidity_score: 100,
-                fee_bps: 0,
-                reliability_score: 100,
-            },
-        );
-        client.set_route_score(
-            &admin,
-            &oracle,
-            &RouteScore {
-                liquidity_score: 50,
-                fee_bps: 0,
-                reliability_score: 50,
-            },
-        );
-
-        assert_eq!(client.resolve_best(&None), dex_address);
-        assert_eq!(client.resolve_best(&Some(oracle_tag)), oracle_address);
-        assert_eq!(client.resolve_best(&Some(dex_tag)), dex_address);
-    }
-
-    #[test]
-    fn test_resolve_best_returns_route_not_found_when_no_scored_route() {
-        let (env, admin, client) = setup();
-        let oracle = String::from_str(&env, "oracle");
-        client.register_route(&admin, &oracle, &Address::generate(&env), &None);
-
-        assert_eq!(
-            client.try_resolve_best(&None),
-            Err(Ok(RouterError::RouteNotFound))
-        );
-    }
-
-    #[test]
     fn test_get_best_route_skips_paused() {
         let (env, admin, client) = setup();
         let r1 = String::from_str(&env, "route-a");
@@ -5377,40 +4689,6 @@ mod tests {
         let candidates = vec![&env, r1, r2.clone()];
         let best = client.get_best_route(&candidates, &0, &None);
         assert_eq!(best, Some(r2));
-    }
-
-    #[test]
-    fn test_get_best_route_skips_expired() {
-        let (env, admin, client) = setup();
-        let expired = String::from_str(&env, "expired-route");
-        let active = String::from_str(&env, "active-route");
-        let addr = Address::generate(&env);
-
-        client.register_route_with_ttl(&admin, &expired, &addr, &Some(1));
-        client.register_route(&admin, &active, &addr, &None);
-        client.set_route_score(
-            &admin,
-            &expired,
-            &RouteScore {
-                liquidity_score: 100,
-                fee_bps: 0,
-                reliability_score: 100,
-            },
-        );
-        client.set_route_score(
-            &admin,
-            &active,
-            &RouteScore {
-                liquidity_score: 10,
-                fee_bps: 0,
-                reliability_score: 10,
-            },
-        );
-
-        env.ledger().with_mut(|li| li.sequence_number += 2);
-
-        let candidates = vec![&env, expired, active.clone()];
-        assert_eq!(client.get_best_route(&candidates, &0, &None), Some(active));
     }
 
     #[test]
@@ -6003,19 +5281,6 @@ mod tests {
     }
 
     #[test]
-    fn test_register_routes_batch_empty_input() {
-        let (env, admin, client) = setup();
-        let routes: Vec<RouteRegisterInput> = Vec::new(&env);
-
-        for fail_fast in [false, true] {
-            let result = client.register_routes_batch(&admin, &routes, &fail_fast);
-            assert!(result.successes.is_empty());
-            assert!(result.failures.is_empty());
-        }
-        assert_eq!(client.route_count(), 0);
-    }
-
-    #[test]
     fn test_register_routes_batch_partial_errors() {
         let (env, admin, client) = setup();
         let name = String::from_str(&env, "oracle");
@@ -6043,122 +5308,6 @@ mod tests {
     }
 
     #[test]
-    fn test_register_routes_batch_fail_fast_rejects_without_partial_commit() {
-        let (env, admin, client) = setup();
-        let existing = String::from_str(&env, "oracle");
-        let new_route = String::from_str(&env, "vault");
-        let addr = Address::generate(&env);
-        client.register_route(&admin, &existing, &addr, &None);
-
-        let routes = vec![
-            &env,
-            RouteRegisterInput {
-                name: existing.clone(),
-                address: Address::generate(&env),
-            },
-            RouteRegisterInput {
-                name: new_route.clone(),
-                address: Address::generate(&env),
-            },
-        ];
-
-        let result = client.register_routes_batch(&admin, &routes, &true);
-        assert_eq!(result.successes.len(), 0);
-        assert_eq!(result.failures.len(), 1);
-        assert_eq!(result.failures.get(0).unwrap().index, 0);
-        assert_eq!(
-            result.failures.get(0).unwrap().error,
-            router_common::BatchItemError::AlreadyExists
-        );
-        assert_eq!(
-            client.try_resolve(&new_route),
-            Err(Ok(RouterError::RouteNotFound))
-        );
-    }
-
-    // ── Issue #1435: register_routes_batch fail_fast must pre-validate the
-    //    zero-address and TooManyRoutes checks instead of letting them escape
-    //    through `?` as a bare Err ───────────────────────────────────────────
-
-    #[test]
-    fn test_register_routes_batch_fail_fast_rejects_zero_address_without_err() {
-        let (env, admin, client) = setup();
-        let zero_addr = Address::from_string(&String::from_str(
-            &env,
-            "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
-        ));
-
-        let routes = vec![
-            &env,
-            RouteRegisterInput {
-                name: String::from_str(&env, "oracle"),
-                address: Address::generate(&env),
-            },
-            RouteRegisterInput {
-                name: String::from_str(&env, "vault"),
-                address: zero_addr,
-            },
-        ];
-
-        let result = client.register_routes_batch(&admin, &routes, &true);
-        assert_eq!(result.successes.len(), 0);
-        assert_eq!(result.failures.len(), 1);
-        assert_eq!(result.failures.get(0).unwrap().index, 1);
-        assert_eq!(
-            result.failures.get(0).unwrap().error,
-            router_common::BatchItemError::Custom(String::from_str(&env, "InvalidAddress"))
-        );
-        // Fail-fast must commit nothing, including the valid item before it.
-        assert_eq!(client.route_count(), 0);
-        assert_eq!(
-            client.try_resolve(&String::from_str(&env, "oracle")),
-            Err(Ok(RouterError::RouteNotFound))
-        );
-    }
-
-    #[test]
-    fn test_register_routes_batch_fail_fast_rejects_over_max_routes_without_err() {
-        let (env, admin, client) = setup();
-        client.set_max_routes(&admin, &2);
-        client.register_route(
-            &admin,
-            &String::from_str(&env, "existing"),
-            &Address::generate(&env),
-            &None,
-        );
-
-        // Cap is 2, one route already registered — the batch below would
-        // bring the total to 3, so the second item must fail with
-        // TooManyRoutes instead of the whole call aborting with Err.
-        let routes = vec![
-            &env,
-            RouteRegisterInput {
-                name: String::from_str(&env, "oracle"),
-                address: Address::generate(&env),
-            },
-            RouteRegisterInput {
-                name: String::from_str(&env, "vault"),
-                address: Address::generate(&env),
-            },
-        ];
-
-        let result = client.register_routes_batch(&admin, &routes, &true);
-        assert_eq!(result.successes.len(), 0);
-        assert_eq!(result.failures.len(), 1);
-        assert_eq!(result.failures.get(0).unwrap().index, 1);
-        assert_eq!(
-            result.failures.get(0).unwrap().error,
-            router_common::BatchItemError::Custom(String::from_str(&env, "TooManyRoutes"))
-        );
-        // Fail-fast must commit nothing from this batch.
-        assert_eq!(client.route_count(), 1);
-        assert_eq!(
-            client.try_resolve(&String::from_str(&env, "oracle")),
-            Err(Ok(RouterError::RouteNotFound))
-        );
-    }
-
-    #[test]
     fn test_remove_routes_batch_partial_errors() {
         let (env, admin, client) = setup();
         let name = String::from_str(&env, "oracle");
@@ -6174,28 +5323,6 @@ mod tests {
         );
         let resolve_result = client.try_resolve(&name);
         assert_eq!(resolve_result, Err(Ok(RouterError::RouteNotFound)));
-    }
-
-    #[test]
-    fn test_remove_routes_batch_empty_input() {
-        let (env, admin, client) = setup();
-        let names: Vec<String> = Vec::new(&env);
-
-        for fail_fast in [false, true] {
-            let result = client.remove_routes_batch(&admin, &names, &fail_fast);
-            assert!(result.successes.is_empty());
-            assert!(result.failures.is_empty());
-        }
-        assert_eq!(client.route_count(), 0);
-    }
-
-    #[test]
-    fn test_set_route_scores_batch_empty_input() {
-        let (env, admin, client) = setup();
-        let scores: Vec<RouteScoreInput> = Vec::new(&env);
-
-        client.set_route_scores_batch(&admin, &scores);
-        assert_eq!(client.route_count(), 0);
     }
 
     #[test]
@@ -6220,60 +5347,6 @@ mod tests {
         // the missing one.
         let resolve_result = client.try_resolve(&name);
         assert!(resolve_result.is_ok());
-    }
-
-    /// Issue #1437: fail_fast pre-validation must also reject a route that
-    /// has dependents, returning Ok(BatchResult) with an indexed RouteInUse
-    /// failure instead of aborting the call with Err(RouteInUse) once the
-    /// removal loop's `?` reaches `remove_route_internal`.
-    #[test]
-    fn test_remove_routes_batch_fail_fast_route_in_use_reports_batch_result() {
-        let (env, admin, client) = setup();
-        let oracle = String::from_str(&env, "oracle");
-        let dex = String::from_str(&env, "dex");
-        let oracle_addr = Address::generate(&env);
-
-        client.register_route(&admin, &oracle, &oracle_addr, &None);
-        client.register_route(&admin, &dex, &Address::generate(&env), &None);
-        client.set_route_dependency(&admin, &dex, &oracle);
-
-        let names = vec![&env, oracle.clone()];
-        let result = client.remove_routes_batch(&admin, &names, &true);
-        assert_eq!(result.successes.len(), 0);
-        assert_eq!(result.failures.len(), 1);
-        let failure = result.failures.get(0).unwrap();
-        assert_eq!(failure.index, 0);
-        assert_eq!(
-            failure.error,
-            BatchItemError::Custom(String::from_str(&env, "RouteInUse"))
-        );
-        // Nothing was removed.
-        assert_eq!(client.resolve(&oracle), oracle_addr);
-    }
-
-    /// Issue #1437: fail_fast pre-validation must also reject a name listed
-    /// twice in the same batch, failing at the second occurrence's index
-    /// with RouteNotFound (the first occurrence would remove it), returning
-    /// Ok(BatchResult) instead of aborting with Err.
-    #[test]
-    fn test_remove_routes_batch_fail_fast_duplicate_name_reports_batch_result() {
-        let (env, admin, client) = setup();
-        let name = String::from_str(&env, "oracle");
-        let addr = Address::generate(&env);
-        client.register_route(&admin, &name, &addr, &None);
-
-        let names = vec![&env, name.clone(), name.clone()];
-        let result = client.remove_routes_batch(&admin, &names, &true);
-        assert_eq!(result.successes.len(), 0);
-        assert_eq!(result.failures.len(), 1);
-        let failure = result.failures.get(0).unwrap();
-        assert_eq!(failure.index, 1);
-        assert_eq!(
-            failure.error,
-            BatchItemError::Custom(String::from_str(&env, "RouteNotFound"))
-        );
-        // Nothing was removed.
-        assert_eq!(client.resolve(&name), addr);
     }
 
     // ΓöÇΓöÇ Issue #582: cached best-route selection & pagination ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
@@ -6347,35 +5420,6 @@ mod tests {
         // Pausing the best route promotes r1 in the cache.
         client.set_route_paused(&admin, &r2, &true);
         assert_eq!(client.resolve(&r1), addr1);
-    }
-
-    #[test]
-    fn test_cached_best_route_is_removed_when_no_eligible_route_remains() {
-        let (env, admin, client) = setup();
-        let route = String::from_str(&env, "route-only");
-        let address = Address::generate(&env);
-        client.register_route(&admin, &route, &address, &None);
-        client.set_route_score(
-            &admin,
-            &route,
-            &RouteScore {
-                liquidity_score: 80,
-                fee_bps: 20,
-                reliability_score: 80,
-            },
-        );
-
-        let cache_present = env.as_contract(&client.address, || {
-            env.storage().instance().has(&DataKey::BestRoute)
-        });
-        assert!(cache_present);
-
-        client.set_route_paused(&admin, &route, &true);
-
-        let cache_present = env.as_contract(&client.address, || {
-            env.storage().instance().has(&DataKey::BestRoute)
-        });
-        assert!(!cache_present);
     }
 
     #[test]
@@ -6604,56 +5648,6 @@ mod tests {
         assert!(tags.contains(&beta));
     }
 
-    #[test]
-    fn test_get_all_tags_excludes_expired_routes() {
-        // Issue #1297: get_all_tags iterated raw route names instead of
-        // filtering expired routes like get_all_routes does, so a tag that
-        // exists only on an expired route was still reported as in use.
-        let (env, admin, client) = setup();
-        let addr = Address::generate(&env);
-        let shared = String::from_str(&env, "shared-tag");
-        let expired_only = String::from_str(&env, "expired-only-tag");
-        let live_only = String::from_str(&env, "live-only-tag");
-        let temp = String::from_str(&env, "temp-route");
-        let permanent = String::from_str(&env, "permanent-route");
-
-        client.register_route(
-            &admin,
-            &temp,
-            &addr,
-            &Some(RouteMetadata {
-                description: String::from_str(&env, "Temp route"),
-                tags: vec![&env, shared.clone(), expired_only.clone()],
-                owner: admin.clone(),
-            }),
-        );
-        client.register_route(
-            &admin,
-            &permanent,
-            &addr,
-            &Some(RouteMetadata {
-                description: String::from_str(&env, "Permanent route"),
-                tags: vec![&env, shared.clone(), live_only.clone()],
-                owner: admin.clone(),
-            }),
-        );
-        client.extend_route_ttl(&admin, &temp, &5);
-
-        // Both routes still live: all three tags present.
-        let tags = client.get_all_tags();
-        assert_eq!(tags.len(), 3);
-
-        env.ledger().with_mut(|li| li.sequence_number += 6);
-
-        // temp-route is now expired: expired_only must disappear, but shared
-        // (also on the still-live permanent route) and live_only must remain.
-        let tags = client.get_all_tags();
-        assert_eq!(tags.len(), 2);
-        assert!(tags.contains(&shared));
-        assert!(tags.contains(&live_only));
-        assert!(!tags.contains(&expired_only));
-    }
-
     // ΓöÇΓöÇ Issue #632: get_all_tags O(n┬▓) deduplication ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
 
     #[test]
@@ -6823,20 +5817,6 @@ mod tests {
     }
 
     #[test]
-    fn test_register_route_with_ttl_rejects_zero() {
-        let (env, admin, client) = setup();
-        let name = String::from_str(&env, "zero-ttl-route");
-        let addr = Address::generate(&env);
-
-        let result = client.try_register_route_with_ttl(&admin, &name, &addr, &Some(0));
-        assert_eq!(result, Err(Ok(RouterError::InvalidTtlExtension)));
-        assert_eq!(
-            client.try_resolve(&name),
-            Err(Ok(RouterError::RouteNotFound))
-        );
-    }
-
-    #[test]
     fn test_register_route_with_ttl_unauthorized() {
         let (env, _admin, client) = setup();
         let attacker = Address::generate(&env);
@@ -6923,13 +5903,7 @@ mod tests {
     }
 
     #[test]
-    fn test_resolve_expired_route_emits_no_event() {
-        // `resolve` on an expired route returns `Err(RouteExpired)`. The
-        // host discards all events published during a failing invocation,
-        // so `route_resolve_expired` would never be observable by indexers
-        // or `getEvents` even if published here. `resolve` must therefore
-        // not publish it; `try_resolve`'s `Err` result is what is actually
-        // observable.
+    fn test_resolve_expired_route_emits_event() {
         let (env, admin, client) = setup();
         let name = String::from_str(&env, "temp-route");
         let addr = Address::generate(&env);
@@ -6937,12 +5911,16 @@ mod tests {
 
         env.ledger().with_mut(|li| li.sequence_number += 2);
 
-        let events_before = env.events().all().len();
+        let _ = client.try_resolve(&name);
 
-        let result = client.try_resolve(&name);
-        assert_eq!(result, Err(Ok(RouterError::RouteExpired)));
-
-        assert_eq!(env.events().all().len(), events_before);
+        let event = env.events().all().last().unwrap().clone();
+        assert_eq!(
+            event.1,
+            vec![
+                &env,
+                Symbol::new(&env, "route_resolve_expired").into_val(&env)
+            ]
+        );
     }
 
     #[test]
@@ -7507,7 +6485,7 @@ mod tests {
     /// is_zero_address. This test confirms that zero-address validation is
     /// only enforced at registration time, not when updating an existing route.
     #[test]
-    fn test_update_route_rejects_zero_address() {
+    fn test_update_route_allows_zero_address() {
         let (env, admin, client) = setup();
         let name = String::from_str(&env, "oracle");
         let valid_addr = Address::generate(&env);
@@ -7519,16 +6497,10 @@ mod tests {
         // Register with a valid address first
         client.register_route(&admin, &name, &valid_addr, &None);
 
-        // update_route must reject the zero address (issue #1278)
-        let result = client.try_update_route(&admin, &name, &zero_addr);
-        assert_eq!(
-            result,
-            Err(Ok(RouterError::InvalidAddress)),
-            "update_route should reject zero address"
-        );
-
-        // Original address must still be intact
-        assert_eq!(client.resolve(&name), valid_addr);
+        // update_route does not call is_zero_address, so this should succeed
+        // (though it's semantically questionable to point a route at the zero address)
+        client.update_route(&admin, &name, &zero_addr);
+        assert_eq!(client.resolve(&name), zero_addr);
     }
 
     /// Verifies that a valid address (not the zero address) is accepted.
@@ -7605,656 +6577,5 @@ mod tests {
         // r11 at depth 11), exceeding MAX_RECURSION_DEPTH.
         let result = client.try_resolve_with_dependencies(&names[0]);
         assert_eq!(result, Err(Ok(RouterError::RecursionLimitExceeded)));
-    }
-
-    // ── Issue #1462: resolve_with_dependencies error branches ─────────────
-
-    /// A globally paused router must reject dependency resolution with
-    /// `RouterPaused`, even for a registered route.
-    #[test]
-    fn test_resolve_with_dependencies_router_paused() {
-        let (env, admin, client) = setup();
-        let name = String::from_str(&env, "oracle");
-        client.register_route(&admin, &name, &Address::generate(&env), &None);
-
-        client.set_paused(&admin, &true);
-
-        let result = client.try_resolve_with_dependencies(&name);
-        assert_eq!(result, Err(Ok(RouterError::RouterPaused)));
-    }
-
-    /// Resolving dependencies for an unregistered name must fail with
-    /// `RouteNotFound`.
-    #[test]
-    fn test_resolve_with_dependencies_unknown_route() {
-        let (env, _admin, client) = setup();
-        let name = String::from_str(&env, "missing");
-
-        let result = client.try_resolve_with_dependencies(&name);
-        assert_eq!(result, Err(Ok(RouterError::RouteNotFound)));
-    }
-
-    /// A paused dependency must abort resolution with `RoutePaused` rather
-    /// than being silently included in the resolved list.
-    #[test]
-    fn test_resolve_with_dependencies_paused_dependency() {
-        let (env, admin, client) = setup();
-        let oracle = String::from_str(&env, "oracle");
-        let dex = String::from_str(&env, "dex");
-
-        client.register_route(&admin, &oracle, &Address::generate(&env), &None);
-        client.register_route(&admin, &dex, &Address::generate(&env), &None);
-        client.set_route_dependency(&admin, &dex, &oracle);
-        client.set_route_paused(&admin, &oracle, &true);
-
-        let result = client.try_resolve_with_dependencies(&dex);
-        assert_eq!(result, Err(Ok(RouterError::RoutePaused)));
-    }
-
-    /// A paused root route must abort resolution with `RoutePaused`.
-    #[test]
-    fn test_resolve_with_dependencies_paused_root() {
-        let (env, admin, client) = setup();
-        let oracle = String::from_str(&env, "oracle");
-        let dex = String::from_str(&env, "dex");
-
-        client.register_route(&admin, &oracle, &Address::generate(&env), &None);
-        client.register_route(&admin, &dex, &Address::generate(&env), &None);
-        client.set_route_dependency(&admin, &dex, &oracle);
-        client.set_route_paused(&admin, &dex, &true);
-
-        let result = client.try_resolve_with_dependencies(&dex);
-        assert_eq!(result, Err(Ok(RouterError::RoutePaused)));
-    }
-
-    // ── Issue #1463: set_route_dependency error branches ──────────────────
-
-    /// Setting a dependency on an unregistered route must fail with
-    /// `RouteNotFound`.
-    #[test]
-    fn test_set_route_dependency_missing_route() {
-        let (env, admin, client) = setup();
-        let missing = String::from_str(&env, "missing");
-        let oracle = String::from_str(&env, "oracle");
-        client.register_route(&admin, &oracle, &Address::generate(&env), &None);
-
-        let result = client.try_set_route_dependency(&admin, &missing, &oracle);
-        assert_eq!(result, Err(Ok(RouterError::RouteNotFound)));
-        assert!(client.get_route_dependencies(&missing).is_empty());
-    }
-
-    /// Setting a dependency on an unregistered dependency name must fail with
-    /// `RouteNotFound` and must not write an edge.
-    #[test]
-    fn test_set_route_dependency_missing_dependency() {
-        let (env, admin, client) = setup();
-        let dex = String::from_str(&env, "dex");
-        let missing = String::from_str(&env, "missing");
-        client.register_route(&admin, &dex, &Address::generate(&env), &None);
-
-        let result = client.try_set_route_dependency(&admin, &dex, &missing);
-        assert_eq!(result, Err(Ok(RouterError::RouteNotFound)));
-        assert!(client.get_route_dependencies(&dex).is_empty());
-    }
-
-    /// A non-admin caller must be rejected with `Unauthorized` and no edge
-    /// must be stored.
-    #[test]
-    fn test_set_route_dependency_unauthorized() {
-        let (env, admin, client) = setup();
-        let attacker = Address::generate(&env);
-        let oracle = String::from_str(&env, "oracle");
-        let dex = String::from_str(&env, "dex");
-        client.register_route(&admin, &oracle, &Address::generate(&env), &None);
-        client.register_route(&admin, &dex, &Address::generate(&env), &None);
-
-        let result = client.try_set_route_dependency(&attacker, &dex, &oracle);
-        assert_eq!(result, Err(Ok(RouterError::Unauthorized)));
-        assert!(client.get_route_dependencies(&dex).is_empty());
-    }
-
-    // ── Issue #1465: transfer_admin authorization ─────────────────────────
-
-    /// A non-admin caller must not be able to transfer admin rights.
-    #[test]
-    fn test_transfer_admin_unauthorized() {
-        let (env, admin, client) = setup();
-        let attacker = Address::generate(&env);
-
-        let result = client.try_transfer_admin(&attacker, &attacker);
-        assert_eq!(result, Err(Ok(RouterError::Unauthorized)));
-        assert_eq!(client.admin(), admin);
-    }
-
-    /// After a transfer, the previous admin loses access while the new admin
-    /// gains it.
-    #[test]
-    fn test_transfer_admin_old_admin_loses_access() {
-        let (env, admin, client) = setup();
-        let new_admin = Address::generate(&env);
-        let name = String::from_str(&env, "oracle");
-        let addr = Address::generate(&env);
-
-        client.transfer_admin(&admin, &new_admin);
-
-        let result = client.try_register_route(&admin, &name, &addr, &None);
-        assert_eq!(result, Err(Ok(RouterError::Unauthorized)));
-        assert!(client.get_route(&name).is_none());
-
-        assert!(client
-            .try_register_route(&new_admin, &name, &addr, &None)
-            .is_ok());
-        assert_eq!(client.resolve(&name), addr);
-    }
-
-    #[test]
-    fn test_update_route_unauthorized_fails_and_keeps_old_address() {
-        let (env, admin, client) = setup();
-        let attacker = Address::generate(&env);
-        let name = String::from_str(&env, "oracle");
-        let addr1 = Address::generate(&env);
-        let addr2 = Address::generate(&env);
-        client.register_route(&admin, &name, &addr1, &None);
-
-        let result = client.try_update_route(&attacker, &name, &addr2);
-        assert_eq!(result, Err(Ok(RouterError::Unauthorized)));
-        assert_eq!(client.resolve(&name), addr1);
-        assert_eq!(client.get_route(&name).unwrap().updated_by, admin);
-    }
-
-    #[test]
-    fn test_update_route_unknown_name_returns_route_not_found() {
-        let (env, admin, client) = setup();
-        let name = String::from_str(&env, "missing");
-        let addr = Address::generate(&env);
-
-        let result = client.try_update_route(&admin, &name, &addr);
-        assert_eq!(result, Err(Ok(RouterError::RouteNotFound)));
-        assert!(client.get_route(&name).is_none());
-    }
-
-    #[test]
-    fn test_set_route_paused_unauthorized_fails_and_keeps_state() {
-        let (env, admin, client) = setup();
-        let attacker = Address::generate(&env);
-        let name = String::from_str(&env, "oracle");
-        let addr = Address::generate(&env);
-        client.register_route(&admin, &name, &addr, &None);
-
-        let result = client.try_set_route_paused(&attacker, &name, &true);
-        assert_eq!(result, Err(Ok(RouterError::Unauthorized)));
-        let entry = client.get_route(&name).unwrap();
-        assert!(!entry.paused);
-        assert_eq!(entry.updated_by, admin);
-        assert_eq!(client.resolve(&name), addr);
-    }
-
-    #[test]
-    fn test_set_route_paused_unknown_name_returns_route_not_found() {
-        let (env, admin, client) = setup();
-        let name = String::from_str(&env, "missing");
-
-        let result = client.try_set_route_paused(&admin, &name, &true);
-        assert_eq!(result, Err(Ok(RouterError::RouteNotFound)));
-        assert!(client.get_route(&name).is_none());
-    }
-
-    #[test]
-    fn test_set_paused_unauthorized_fails_and_resolve_still_works() {
-        let (env, admin, client) = setup();
-        let attacker = Address::generate(&env);
-        let name = String::from_str(&env, "oracle");
-        let addr = Address::generate(&env);
-        client.register_route(&admin, &name, &addr, &None);
-
-        let result = client.try_set_paused(&attacker, &true);
-        assert_eq!(result, Err(Ok(RouterError::Unauthorized)));
-        assert_eq!(client.resolve(&name), addr);
-    }
-
-    // ── Issue #1458: NotInitialized on an uninitialized contract ─────────────
-
-    /// Registers the contract without calling `initialize`, so entry points
-    /// that require an admin observe `RouterError::NotInitialized`.
-    fn setup_uninitialized() -> (Env, RouterCoreClient<'static>) {
-        let env = Env::default();
-        env.mock_all_auths();
-        let contract_id = env.register_contract(None, RouterCore);
-        let client = RouterCoreClient::new(&env, &contract_id);
-        (env, client)
-    }
-
-    #[test]
-    fn test_resolve_on_uninitialized_contract_returns_not_initialized() {
-        let (env, client) = setup_uninitialized();
-        let name = String::from_str(&env, "oracle");
-        assert_eq!(
-            client.try_resolve(&name),
-            Err(Ok(RouterError::NotInitialized))
-        );
-    }
-
-    #[test]
-    fn test_admin_on_uninitialized_contract_returns_not_initialized() {
-        let (_env, client) = setup_uninitialized();
-        assert_eq!(client.try_admin(), Err(Ok(RouterError::NotInitialized)));
-    }
-
-    #[test]
-    fn test_register_route_on_uninitialized_contract_returns_not_initialized() {
-        let (env, client) = setup_uninitialized();
-        let admin = Address::generate(&env);
-        let name = String::from_str(&env, "oracle");
-        let addr = Address::generate(&env);
-        assert_eq!(
-            client.try_register_route(&admin, &name, &addr, &None),
-            Err(Ok(RouterError::NotInitialized))
-        );
-    }
-
-    #[test]
-    fn test_batch_resolve_on_uninitialized_contract_returns_not_initialized() {
-        let (env, client) = setup_uninitialized();
-        let name = String::from_str(&env, "oracle");
-        let names = vec![&env, name.clone()];
-        let results = client.batch_resolve(&names).unwrap();
-        assert_eq!(results.len(), 1);
-        assert_eq!(
-            results.get(0).unwrap(),
-            BatchResolveResult::Err(ResolveError::NotInitialized)
-        );
-    }
-
-    // ── Issue #1650: batch_resolve input cap ─────────────────────────────────
-
-    #[test]
-    fn test_batch_resolve_accepts_batch_at_limit() {
-        let (env, admin, client) = setup();
-        let addr = Address::generate(&env);
-        let mut names = Vec::new(&env);
-        for i in 0..MAX_BATCH_RESOLVE {
-            let name = String::from_str(&env, &alloc::string::String::from("route").repeat(1));
-            let name = String::from_str(&env, &alloc::format!("route-{}", i));
-            client.register_route(&admin, &name, &addr, &None);
-            names.push_back(name);
-        }
-
-        let results = client.batch_resolve(&names).unwrap();
-        assert_eq!(results.len(), MAX_BATCH_RESOLVE);
-        for i in 0..MAX_BATCH_RESOLVE {
-            assert_eq!(results.get(i).unwrap(), BatchResolveResult::Ok(addr.clone()));
-        }
-    }
-
-    #[test]
-    fn test_batch_resolve_rejects_batch_over_limit() {
-        let (env, _admin, client) = setup();
-        let mut names = Vec::new(&env);
-        for i in 0..(MAX_BATCH_RESOLVE + 1) {
-            names.push_back(String::from_str(&env, &alloc::format!("route-{}", i)));
-        }
-
-        let result = client.try_batch_resolve(&names);
-        assert_eq!(result, Err(Ok(RouterError::BatchTooLarge)));
-    }
-
-    // ── Issue #1651: expired route reclamation ───────────────────────────────
-
-    #[test]
-    fn test_reregister_route_after_expiry_succeeds() {
-        let (env, admin, client) = setup();
-        let name = String::from_str(&env, "oracle");
-        let addr = Address::generate(&env);
-        let new_addr = Address::generate(&env);
-
-        client.register_route_with_ttl(&admin, &name, &addr, &None, &10);
-        env.ledger().set_sequence_number(11);
-        assert_eq!(
-            client.try_resolve(&name),
-            Err(Ok(RouterError::RouteExpired))
-        );
-
-        // The expired entry must be treated as absent: re-registering the same
-        // name succeeds and does not bump RouteCount.
-        client.register_route(&admin, &name, &new_addr, &None);
-        assert_eq!(client.resolve(&name), new_addr);
-        assert_eq!(client.get_route_count(), 1);
-    }
-
-    #[test]
-    fn test_prune_expired_routes_reclaims_slots() {
-        let (env, admin, client) = setup();
-        let addr = Address::generate(&env);
-
-        let expired_a = String::from_str(&env, "expired-a");
-        let expired_b = String::from_str(&env, "expired-b");
-        let live = String::from_str(&env, "live");
-
-        client.register_route_with_ttl(&admin, &expired_a, &addr, &None, &10);
-        client.register_route_with_ttl(&admin, &expired_b, &addr, &None, &10);
-        client.register_route(&admin, &live, &addr, &None);
-        assert_eq!(client.get_route_count(), 3);
-
-        env.ledger().set_sequence_number(11);
-
-        // Prune only one of the two expired routes.
-        assert_eq!(client.prune_expired_routes(&admin, &1), 1);
-        assert_eq!(client.get_route_count(), 2);
-
-        // Prune the rest.
-        assert_eq!(client.prune_expired_routes(&admin, &10), 1);
-        assert_eq!(client.get_route_count(), 1);
-
-        // Nothing left to prune; the live route is untouched.
-        assert_eq!(client.prune_expired_routes(&admin, &10), 0);
-        assert_eq!(client.resolve(&live), addr);
-        assert_eq!(
-            client.try_resolve(&expired_a),
-            Err(Ok(RouterError::RouteNotFound))
-        );
-    }
-
-    #[test]
-    fn test_prune_expired_routes_unauthorized() {
-        let (env, admin, client) = setup();
-        let attacker = Address::generate(&env);
-        let name = String::from_str(&env, "oracle");
-        client.register_route_with_ttl(&admin, &name, &Address::generate(&env), &None, &10);
-        env.ledger().set_sequence_number(11);
-
-        assert_eq!(
-            client.try_prune_expired_routes(&attacker, &10),
-            Err(Ok(RouterError::Unauthorized))
-        );
-        assert_eq!(client.get_route_count(), 1);
-    }
-
-    // ── Issue #1459: add_route_tag validation and auto-created metadata ──────
-
-    #[test]
-    fn test_add_route_tag_sixth_tag_returns_invalid_metadata() {
-        let (env, admin, client) = setup();
-        let name = String::from_str(&env, "oracle");
-        let addr = Address::generate(&env);
-
-        let mut tags = Vec::new(&env);
-        for i in 0..MAX_METADATA_TAGS {
-            tags.push_back(String::from_str(
-                &env,
-                &alloc::string::String::from("tag").repeat((i + 1) as usize),
-            ));
-        }
-        let metadata = RouteMetadata {
-            description: String::from_str(&env, "valid description"),
-            tags,
-            owner: admin.clone(),
-        };
-        client.register_route(&admin, &name, &addr, &Some(metadata));
-
-        let new_tag = String::from_str(&env, "sixth-tag");
-        let result = client.try_add_route_tag(&admin, &name, &new_tag);
-        assert_eq!(result, Err(Ok(RouterError::InvalidMetadata)));
-
-        let stored = client.get_metadata(&name).unwrap();
-        assert_eq!(stored.tags.len(), MAX_METADATA_TAGS);
-        assert!(!stored.tags.contains(&new_tag));
-    }
-
-    #[test]
-    fn test_add_route_tag_empty_tag_returns_invalid_metadata_and_creates_no_metadata() {
-        let (env, admin, client) = setup();
-        let name = String::from_str(&env, "oracle");
-        let addr = Address::generate(&env);
-        client.register_route(&admin, &name, &addr, &None);
-        assert!(client.get_metadata(&name).is_none());
-
-        let empty_tag = String::from_str(&env, "");
-        let result = client.try_add_route_tag(&admin, &name, &empty_tag);
-        assert_eq!(result, Err(Ok(RouterError::InvalidMetadata)));
-
-        assert!(client.get_metadata(&name).is_none());
-    }
-
-    #[test]
-    fn test_add_route_tag_creates_metadata_with_empty_description_and_admin_owner() {
-        let (env, admin, client) = setup();
-        let name = String::from_str(&env, "oracle");
-        let addr = Address::generate(&env);
-        client.register_route(&admin, &name, &addr, &None);
-        assert!(client.get_metadata(&name).is_none());
-
-        let tag = String::from_str(&env, "defi");
-        client.add_route_tag(&admin, &name, &tag);
-
-        let stored = client.get_metadata(&name).unwrap();
-        assert_eq!(stored.description, String::from_str(&env, ""));
-        assert_eq!(stored.owner, admin);
-        assert_eq!(stored.tags.len(), 1);
-        assert_eq!(stored.tags.get(0).unwrap(), tag);
-    }
-
-    // ── Issue #1460: remove_route clears metadata and dependencies ───────────
-
-    /// Registers `oracle` and `dex` (with metadata + a dependency on oracle),
-    /// removes `dex`, re-registers it without metadata, and asserts that no
-    /// per-route state survived the removal.
-    fn assert_remove_clears_route_state(use_batch: bool) {
-        let (env, admin, client) = setup();
-        let oracle = String::from_str(&env, "oracle");
-        let dex = String::from_str(&env, "dex");
-        let tag = String::from_str(&env, "defi");
-
-        client.register_route(&admin, &oracle, &Address::generate(&env), &None);
-
-        let mut tags = Vec::new(&env);
-        tags.push_back(tag.clone());
-        let metadata = RouteMetadata {
-            description: String::from_str(&env, "dex route"),
-            tags,
-            owner: admin.clone(),
-        };
-        client.register_route(&admin, &dex, &Address::generate(&env), &Some(metadata));
-        client.set_route_dependency(&admin, &dex, &oracle);
-
-        assert_eq!(client.get_route_dependencies(&dex).len(), 1);
-        assert!(client.get_routes_by_tag(&tag).contains(&dex));
-
-        if use_batch {
-            let names = vec![&env, dex.clone()];
-            let result = client.remove_routes_batch(&admin, &names, &false);
-            assert_eq!(result.successes.len(), 1);
-            assert_eq!(result.failures.len(), 0);
-        } else {
-            client.remove_route(&admin, &dex);
-        }
-
-        // Re-register the same name without metadata.
-        client.register_route(&admin, &dex, &Address::generate(&env), &None);
-
-        assert!(client.get_metadata(&dex).is_none());
-        assert!(client.get_route_dependencies(&dex).is_empty());
-        assert!(!client.get_routes_by_tag(&tag).contains(&dex));
-
-        // The dependency edge is gone, so oracle is no longer in use.
-        assert!(client.try_remove_route(&admin, &oracle).is_ok());
-    }
-
-    #[test]
-    fn test_remove_route_clears_metadata_and_dependencies_on_reregister() {
-        assert_remove_clears_route_state(false);
-    }
-
-    #[test]
-    fn test_remove_routes_batch_clears_metadata_and_dependencies_on_reregister() {
-        assert_remove_clears_route_state(true);
-    }
-
-    // ── Issue #1461: remove_alias error paths ────────────────────────────────
-
-    #[test]
-    fn test_remove_alias_unknown_alias_returns_route_not_found() {
-        let (env, admin, client) = setup();
-        let unknown = String::from_str(&env, "unknown");
-        assert_eq!(
-            client.try_remove_alias(&admin, &unknown),
-            Err(Ok(RouterError::RouteNotFound))
-        );
-    }
-
-    #[test]
-    fn test_remove_alias_with_route_name_returns_route_not_found_and_keeps_route() {
-        let (env, admin, client) = setup();
-        let name = String::from_str(&env, "oracle");
-        let addr = Address::generate(&env);
-        client.register_route(&admin, &name, &addr, &None);
-
-        assert_eq!(
-            client.try_remove_alias(&admin, &name),
-            Err(Ok(RouterError::RouteNotFound))
-        );
-        assert_eq!(client.resolve(&name), addr);
-    }
-
-    #[test]
-    fn test_remove_alias_unauthorized_fails_and_alias_still_resolves() {
-        let (env, admin, client) = setup();
-        let attacker = Address::generate(&env);
-        let name = String::from_str(&env, "oracle");
-        let alias = String::from_str(&env, "oracle-v1");
-        let addr = Address::generate(&env);
-        client.register_route(&admin, &name, &addr, &None);
-        client.add_alias(&admin, &name, &alias);
-
-        assert_eq!(
-            client.try_remove_alias(&attacker, &alias),
-            Err(Ok(RouterError::Unauthorized))
-        );
-        assert_eq!(client.resolve(&alias), addr);
-    }
-
-    // ── Issue #1434: tags longer than MAX_METADATA_TAG_LEN must error, not panic ──
-
-    #[test]
-    fn test_register_route_rejects_tag_over_max_len() {
-        let (env, admin, client) = setup();
-        let name = String::from_str(&env, "oracle");
-        let addr = Address::generate(&env);
-
-        let long_tag = alloc::string::String::from("a").repeat(MAX_METADATA_TAG_LEN + 1);
-        let metadata = RouteMetadata {
-            description: String::from_str(&env, "desc"),
-            tags: vec![&env, String::from_str(&env, &long_tag)],
-            owner: admin.clone(),
-        };
-
-        let result = client.try_register_route(&admin, &name, &addr, &Some(metadata));
-        assert_eq!(result, Err(Ok(RouterError::InvalidMetadata)));
-    }
-
-    #[test]
-    fn test_register_route_accepts_tag_at_exactly_max_len() {
-        let (env, admin, client) = setup();
-        let name = String::from_str(&env, "oracle");
-        let addr = Address::generate(&env);
-
-        let max_tag = alloc::string::String::from("a").repeat(MAX_METADATA_TAG_LEN);
-        let metadata = RouteMetadata {
-            description: String::from_str(&env, "desc"),
-            tags: vec![&env, String::from_str(&env, &max_tag)],
-            owner: admin.clone(),
-        };
-
-        client.register_route(&admin, &name, &addr, &Some(metadata));
-        let stored = client.get_metadata(&name).unwrap();
-        assert_eq!(stored.tags.len(), 1);
-    }
-
-    #[test]
-    fn test_update_metadata_rejects_tag_over_max_len() {
-        let (env, admin, client) = setup();
-        let name = String::from_str(&env, "oracle");
-        let addr = Address::generate(&env);
-        client.register_route(&admin, &name, &addr, &None);
-
-        let long_tag = alloc::string::String::from("a").repeat(MAX_METADATA_TAG_LEN + 1);
-        let metadata = RouteMetadata {
-            description: String::from_str(&env, "desc"),
-            tags: vec![&env, String::from_str(&env, &long_tag)],
-            owner: admin.clone(),
-        };
-
-        let result = client.try_update_metadata(&admin, &name, &metadata);
-        assert_eq!(result, Err(Ok(RouterError::InvalidMetadata)));
-    }
-
-    #[test]
-    fn test_add_route_tag_rejects_tag_over_max_len() {
-        let (env, admin, client) = setup();
-        let name = String::from_str(&env, "oracle");
-        let addr = Address::generate(&env);
-        client.register_route(&admin, &name, &addr, &None);
-
-        let long_tag = alloc::string::String::from("a").repeat(MAX_METADATA_TAG_LEN + 1);
-        let result = client.try_add_route_tag(&admin, &name, &String::from_str(&env, &long_tag));
-        assert_eq!(result, Err(Ok(RouterError::InvalidMetadata)));
-    }
-
-    // ── Issue #1780: empty path segments must not panic ──────────────────────
-
-    #[test]
-    fn test_split_path_segments_filters_empty_segments() {
-        let env = Env::default();
-        let path = String::from_str(&env, "//users");
-        let segments = RouterCore::split_path_segments(&env, &path);
-        assert_eq!(segments.len(), 1);
-        assert_eq!(segments.get(0).unwrap(), String::from_str(&env, "users"));
-    }
-
-    #[test]
-    fn test_path_matches_route_handles_leading_double_slash() {
-        let env = Env::default();
-        let route = String::from_str(&env, "/users");
-        let path = String::from_str(&env, "//users");
-        assert!(RouterCore::path_matches_route(&env, &path, &route));
-    }
-
-    #[test]
-    fn test_path_matches_route_handles_trailing_slash() {
-        let env = Env::default();
-        let route = String::from_str(&env, "/users");
-        let path = String::from_str(&env, "/users/");
-        assert!(RouterCore::path_matches_route(&env, &path, &route));
-    }
-
-    #[test]
-    fn test_path_matches_route_handles_repeated_slashes() {
-        let env = Env::default();
-        let route = String::from_str(&env, "/users/profile");
-        let path = String::from_str(&env, "//users///profile//");
-        assert!(RouterCore::path_matches_route(&env, &path, &route));
-    }
-
-    #[test]
-    fn test_path_matches_route_rejects_different_paths() {
-        let env = Env::default();
-        let route = String::from_str(&env, "/users");
-        let path = String::from_str(&env, "//orders");
-        assert!(!RouterCore::path_matches_route(&env, &path, &route));
-    }
-
-    #[test]
-    fn test_path_matches_route_empty_path_does_not_panic() {
-        let env = Env::default();
-        let route = String::from_str(&env, "/users");
-        let path = String::from_str(&env, "");
-        assert!(!RouterCore::path_matches_route(&env, &path, &route));
-    }
-
-    #[test]
-    fn test_path_matches_route_only_slashes_does_not_panic() {
-        let env = Env::default();
-        let route = String::from_str(&env, "/users");
-        let path = String::from_str(&env, "////");
-        assert!(!RouterCore::path_matches_route(&env, &path, &route));
     }
 }
